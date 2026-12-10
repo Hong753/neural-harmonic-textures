@@ -3,10 +3,9 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export SOURCE="${SOURCE:-/data/colmap_scenes/orange4f}"
-cloud_args=(--source "$SOURCE")
-[[ -z "${LIDAR_PLY:-}" ]] || cloud_args+=(--ply "$LIDAR_PLY")
-lidar_path="$(python "$root/scripts/resolve_orange4f_lidar.py" "${cloud_args[@]}")"
-export LIDAR_PLY="$lidar_path"
+# Orange4F stores its aligned LiDAR samples in the native COLMAP points3D table.
+unset LIDAR_PLY
+export COLMAP_LIDAR=1
 export INIT_CAP=20000000 CAP_MAX=20000000 POSITION_POLICY=fixed
 export FEATURE_ADAM=host SCENE_PROFILE=large50 DATA_FACTOR=2
 export TRAIN_VIEWS=300 STOP_STEP=30000 EVAL_VIEWS=16

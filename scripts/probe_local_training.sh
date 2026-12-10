@@ -28,6 +28,7 @@ extra_args=()
 [[ -z "${DATA_CACHE:-}" ]] || extra_args+=(--data-cache "$DATA_CACHE")
 [[ -z "${INIT_CAP:-}" ]] || extra_args+=(--init-cap "$INIT_CAP")
 [[ -z "${LIDAR_PLY:-}" ]] || extra_args+=(--lidar-ply "$LIDAR_PLY")
+[[ "${COLMAP_LIDAR:-0}" != 1 ]] || extra_args+=(--colmap-lidar)
 [[ -z "${SCENE_PROFILE:-}" ]] || extra_args+=(--scene-profile "$SCENE_PROFILE")
 set +e
 python scripts/probe_local_training.py "$variant" \

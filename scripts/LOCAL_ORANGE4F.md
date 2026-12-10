@@ -53,8 +53,8 @@ including cameras, registered images and at least four valid `points3D` rows.
 This first run expects undistorted PINHOLE/SIMPLE_PINHOLE cameras and matching
 full-resolution images. The preflight changes no inputs.
 
-The initial points come from COLMAP `points3D.bin` or `points3D.txt`; a separate
-`input.ply` or LiDAR PLY is **not** loaded. The trainer samples initialization
+Orange4F stores its LiDAR scan in COLMAP `points3D.bin` or `points3D.txt`.
+The trainer reads these centers directly and samples initialization
 down to the requested cap if necessary. If the checker reports missing or
 placeholder points, stop and adapt the raw cloud before training.
 
@@ -190,8 +190,8 @@ bash scripts/probe_local_training.sh baseline
 bash scripts/probe_local_training.sh no-opacity-reg
 ```
 
-They start directly from `SOURCE=/data/colmap_scenes/orange4f` with fresh
-SfM initialization, a 4M cap, factor-2 RGB, upstream MCMC policy, and a
+They start directly from `SOURCE=/data/colmap_scenes/orange4f` with a fresh
+sample of its LiDAR points, a 4M cap, factor-2 RGB, upstream MCMC policy, and a
 30k learning-rate schedule. They do not read a previous run's configuration
 or checkpoint. Both stop after 3,000 updates via the trainer's
 evaluation callback. Only the second changes the opacity penalty to zero.
@@ -267,7 +267,7 @@ survival and held-out quality. `TRAIN_VIEWS=0` retains the original full set.
 
 At 3k updates on 300 training images, disabling the opacity penalty raised
 PSNR from 13.000 to 16.664 dB on the same 16 held-out views. Run the full
-schedule from a fresh SfM initialization with
+schedule from a fresh sample of the native LiDAR points with
 
 ```bash
 SOURCE=/data/colmap_scenes/orange4f TRAIN_VIEWS=300 DATA_FACTOR=2 CAP_MAX=4000000 \
@@ -301,14 +301,9 @@ and the temporary allocations during growth.
 For an external **raw LiDAR point PLY aligned to the original COLMAP world
 frame**, set `LIDAR_PLY` to its path. The loader uses XYZ, applies the same
 normalization as the cameras and records provenance in `probe.json`.
-With `LIDAR_PLY` unset, the initializer uses the scene's COLMAP `points3D`
-as before. A cloud already imported into that model can use this route.
-For the earlier stride-3 suite, check `cloud.original` and `cloud.cached`
-in its `suite.json` to identify the source on the local machine.
+Orange4F already stores the scan in the native COLMAP `points3D` table.
 
-The two commands below assume `LIDAR_PLY` has been exported to the verified
-aligned PLY, or that the COLMAP points themselves are the intended anchors.
-Both initialize from the raw scene and use the same 4M point limit and 300
+The two commands below use the raw Orange4F scene and the same 4M point limit and 300
 training views. A 30k schedule reaches the release and ramp phases.
 
 ```bash
@@ -355,15 +350,15 @@ git pull --ff-only &&
 bash scripts/train_fixed_lidar20m.sh
 ```
 
-The launcher reads `/data/colmap_scenes/orange4f`. If the prior indexed-LiDAR
-manifest exists, it checks candidate PLY files against its SHA-256. Without a
-manifest it accepts a lone scene `input.ply` by convention. To select a known
-aligned scan explicitly, set `LIDAR_PLY` to its absolute path. The PLY must
-use the same world coordinates as the raw COLMAP cameras. The training log
-reports the selected input and the actual number of anchors.
+The launcher uses the raw `points3D` table under
+`/data/colmap_scenes/orange4f/sparse/0/` as the LiDAR cloud. The factor-2
+image cache links to this same sparse model. The COLMAP loader normalizes
+points and cameras together. The training log reports the raw points file
+and the actual number of anchors.
 
-Both caps are 20,000,000. Every input vertex is used up to that limit. Larger
-clouds are sampled once without replacement. Centers stay fixed for all
+Both caps are 20,000,000. Each of Orange4F's reported 17,461,276 points
+initializes one Gaussian. For clouds above the cap, the trainer samples 20M
+points once without replacement. Centers stay fixed for all
 30,000 updates. Fixed mode disables relocation, growth and position noise. Rotation,
 scale, opacity and appearance follow the no-opacity-penalty NHT schedule.
 The large50 position rate has no effect while XYZ is frozen. The run uses
@@ -379,6 +374,6 @@ depend on the machine and on the visible geometry.
 
 The default output is
 `/data/3dgs_outputs/orange4f/3dgs_finetuning/nht_fixed_lidar20m_factor2_views300`.
-`probe.json` records the PLY, count and fixed-position schedule. Checkpoints
+`probe.json` records the raw points file, count and fixed-position schedule. Checkpoints
 are under `ckpts/`, validation metrics under `stats/`, and rendered
 comparisons under `renders/`.

@@ -49,7 +49,7 @@ def make_probe_config(defaults, variant, result, stop_step):
 
 
 def validate_scene_paths(scene):
-    """Cheap structural check; the upstream parser validates the reconstruction."""
+    """Return the native points file in a complete COLMAP model."""
     if not (scene / "images").is_dir():
         raise FileNotFoundError(f"Scene images directory is missing: {scene / 'images'}")
     model = scene / "sparse" / "0"
@@ -58,7 +58,7 @@ def validate_scene_paths(scene):
     for suffix in ("bin", "txt"):
         if all((model / f"{name}.{suffix}").is_file()
                for name in ("cameras", "images", "points3D")):
-            return model
+            return model / f"points3D.{suffix}"
     raise FileNotFoundError(
         f"COLMAP model missing under {scene / 'sparse'}: expected cameras, images, "
         "and points3D files (.bin or .txt) in sparse/0 or sparse/. "
@@ -118,8 +118,11 @@ def main():
     ap.add_argument("--data-factor", type=int, default=2)
     ap.add_argument("--cap-max", type=int, default=4_000_000)
     ap.add_argument("--init-cap", type=int, help="Maximum initial points; default is cap-max")
-    ap.add_argument("--lidar-ply", type=Path,
-                    help="Raw point PLY aligned to the original COLMAP world frame")
+    cloud_source = ap.add_mutually_exclusive_group()
+    cloud_source.add_argument("--lidar-ply", type=Path,
+                              help="Raw point PLY aligned to the original COLMAP world frame")
+    cloud_source.add_argument("--colmap-lidar", action="store_true",
+                              help="Use the native COLMAP points3D table as the LiDAR cloud")
     ap.add_argument("--position-policy", choices=("free", "fixed", "warmup"), default="free")
     ap.add_argument("--feature-adam", choices=("gpu", "host"), default="gpu",
                     help="Device for Adam updates to the 48 per-point NHT features")
@@ -210,10 +213,22 @@ def main():
                 print(f"LiDAR initialization: using {len(cloud.points):,} of "
                       f"{self.lidar_provenance['source_vertex_count']:,} vertices from {lidar}. "
                       "Computing nearest-neighbor scales.", flush=True)
+            elif args.colmap_lidar:
+                path = validate_scene_paths(source).resolve()
+                count = len(parser.points)
+                self.lidar_provenance = {
+                    "path": str(path), "source_vertex_count": count,
+                    "colmap_to_training": parser.transform.tolist(),
+                }
+                print(f"LiDAR initialization: using {min(count, init_cap):,} of {count:,} "
+                      f"native COLMAP points from {path}. Computing nearest-neighbor scales.",
+                      flush=True)
             kwargs["cap_max"] = init_cap
             splats, optimizers = super().create_initial_splats(cloud, feature_module, **kwargs)
-            if lidar is not None and not torch.isfinite(splats["scales"]).all():
-                raise ValueError("LiDAR KNN produced non-finite log-scales; check for coincident vertices")
+            if self.lidar_provenance is not None:
+                self.lidar_provenance["sampled_vertex_count"] = len(splats["means"])
+                if not torch.isfinite(splats["scales"]).all():
+                    raise ValueError("LiDAR KNN produced non-finite log-scales; check for coincident vertices")
             return splats, optimizers
 
         def eval(self, step, stage="val"):
