@@ -3,6 +3,14 @@
 set -euo pipefail
 NHT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$NHT_ROOT"
+rebuild_only=false
+if [[ $# -gt 1 ]] || [[ $# -eq 1 && "$1" != --gsplat-only ]]; then
+    echo 'Usage: bash scripts/setup_local_cuda128.sh [--gsplat-only]' >&2
+    exit 2
+fi
+if [[ "${1:-}" == --gsplat-only ]]; then
+    rebuild_only=true
+fi
 
 python - <<'PY'
 import os
@@ -31,8 +39,12 @@ expected_gsplat="$(git ls-tree HEAD gsplat | awk '{print $3}')"
     exit 1
 }
 
-python -m pip install 'setuptools==78.1.1' wheel ninja
-python -m pip install torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cu128
+bash scripts/apply_local_patches.sh
+
+if ! $rebuild_only; then
+    python -m pip install 'setuptools==78.1.1' wheel ninja
+    python -m pip install torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cu128
+fi
 python - <<'PY'
 import torch
 if not torch.cuda.is_available():
@@ -47,10 +59,12 @@ export TORCH_CUDA_ARCH_LIST="$(python -c 'import torch; print(";".join(sorted({"
 export TCNN_CUDA_ARCHITECTURES="$(python -c 'import torch; print(";".join(sorted({"%d%d" % torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count())})))')"
 echo "Building for CUDA architectures: $TORCH_CUDA_ARCH_LIST; parallel jobs: $MAX_JOBS"
 
-python -m pip install -r scripts/requirements-local.txt
-python -m pip install --no-build-isolation \
-    'git+https://github.com/rahul-goel/fused-ssim@a7c48d6dd7ac6dc39a7958c7c4452e0b10418f38' \
-    'git+https://github.com/NVlabs/tiny-cuda-nn@3daa6e5b8b8e0fa17971a1a20acfbb3754494b38#subdirectory=bindings/torch'
+if ! $rebuild_only; then
+    python -m pip install -r scripts/requirements-local.txt
+    python -m pip install --no-build-isolation \
+        'git+https://github.com/rahul-goel/fused-ssim@a7c48d6dd7ac6dc39a7958c7c4452e0b10418f38' \
+        'git+https://github.com/NVlabs/tiny-cuda-nn@3daa6e5b8b8e0fa17971a1a20acfbb3754494b38#subdirectory=bindings/torch'
+fi
 # Dependencies are installed explicitly above, including pinned tiny-cuda-nn.
 python -m pip install --no-build-isolation --no-deps -e ./gsplat
 python -m pip check

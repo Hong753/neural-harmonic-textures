@@ -1,0 +1,22 @@
+diff --git a/gsplat/cuda/include/Cameras.cuh b/gsplat/cuda/include/Cameras.cuh
+index f96f3c0..1d7dfd5 100644
+--- a/gsplat/cuda/include/Cameras.cuh
++++ b/gsplat/cuda/include/Cameras.cuh
+@@ -779,11 +779,13 @@ struct OrthographicCameraModel
+         }
+ 
+         const auto point = glm::fvec2{ray.x, ray.y} / ray.z;
+-        // ::isfinite, not std::isfinite: MSVC's <cmath> only declares the std
+-        // overloads as host functions, so nvcc rejects them in device code
+-        // ("calling a __host__ function from a __device__ function"). The
+-        // global-namespace form resolves to CUDA's device overload.
++        // CUDA provides the device overload in the global namespace. Ordinary
++        // C++ translation units also parse this header and require std::isfinite.
++#ifdef __CUDA_ARCH__
+         if(!::isfinite(point.x) || !::isfinite(point.y))
++#else
++        if(!std::isfinite(point.x) || !std::isfinite(point.y))
++#endif
+         {
+             return {
+                 glm::fvec2{0.f, 0.f},

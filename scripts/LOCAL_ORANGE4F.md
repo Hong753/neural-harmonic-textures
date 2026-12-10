@@ -22,6 +22,20 @@ conda environment. The renderer stays at the recorded submodule revision;
 tiny-cuda-nn, fused-ssim, and nerfview also have pinned Git revisions.
 Compilation uses two jobs by default (`MAX_JOBS=4` can override this).
 
+The setup applies a tracked compatibility patch in `scripts/patches/` so that
+ordinary C++ files can include the renderer's camera header: it uses
+`std::isfinite` on the host and retains CUDA's `::isfinite` in device code.
+Applying the patch again is safe. The submodule commit stays pinned, with this
+documented local source patch; model and rendering calculations are unchanged.
+
+If dependencies installed successfully but the gsplat build failed, retry only
+that extension in the existing `nht` environment:
+
+```bash
+git pull --ff-only
+bash scripts/setup_local_cuda128.sh --gsplat-only
+```
+
 Do not run the upstream `setup.sh` for this workflow: it creates a different
 environment and advances the renderer submodule. The local installer omits
 the optional root AOV package and optional NCore/PPISP packages, avoiding the

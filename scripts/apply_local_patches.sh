@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Reproducible build-only compatibility patches on the pinned renderer.
+set -euo pipefail
+NHT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+for patch in "$NHT_ROOT"/scripts/patches/gsplat-*.patch; do
+    if git -C "$NHT_ROOT/gsplat" apply --reverse --check "$patch" >/dev/null 2>&1; then
+        echo "Already applied: $(basename "$patch")"
+    elif git -C "$NHT_ROOT/gsplat" apply --check "$patch"; then
+        git -C "$NHT_ROOT/gsplat" apply "$patch"
+        echo "Applied: $(basename "$patch")"
+    else
+        echo "Cannot apply $(basename "$patch"): the renderer source differs from the expected version." >&2
+        exit 1
+    fi
+done
