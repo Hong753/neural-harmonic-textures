@@ -10,6 +10,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from nht_discrete_lidar import LidarSplitGrowth
+from nht_position_policy import PositionPolicy
 
 
 class TestLidarGrowth(unittest.TestCase):
@@ -58,6 +59,20 @@ class TestLidarGrowth(unittest.TestCase):
             runner.splats["means"][0, 1] += 0.1
         with self.assertRaisesRegex(RuntimeError, "moved away"):
             growth.verify(runner)
+
+    def test_center_warmup_with_numpy_scene_scale(self):
+        runner, _ = self.make_runner("continuous")
+        runner.cfg = SimpleNamespace(max_steps=120000, color_refine_steps=12000)
+        base_lr = np.float64(2.25508152226093) * 3.2e-6
+        runner.optimizers["means"].param_groups[0]["initial_lr"] = base_lr
+        policy = PositionPolicy("warmup", freeze_steps=7000, ramp_steps=2000)
+        for step, expected_lr in [(6999, 0.), (7000, base_lr / 2000),
+                                  (8999, base_lr), (108000, 0.)]:
+            with self.subTest(step=step):
+                lr = policy.before_step(runner, step)
+                self.assertIs(type(lr), float)
+                self.assertEqual(lr, expected_lr)
+                self.assertEqual(runner.splats["means"].requires_grad, lr > 0.)
 
     def test_continuous_clones_can_grow_past_native_population(self):
         runner, xyz = self.make_runner("continuous")

@@ -30,6 +30,8 @@ class PositionPolicy:
         update = step + 1
         if self.mode == "fixed" or update <= self.freeze_steps:
             return 0.0
+        # Scene normalization can leave the optimizer's peak LR as a NumPy scalar.
+        base_lr = float(base_lr)
         ramp_end = self.freeze_steps + self.ramp_steps
         if ramp_end >= max_steps:
             raise ValueError("warmup ramp must finish before the end of the full schedule")
