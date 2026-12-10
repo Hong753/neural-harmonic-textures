@@ -1,0 +1,16 @@
+diff --git a/examples/simple_viewer_nht.py b/examples/simple_viewer_nht.py
+index 3302573..8987f67 100644
+--- a/examples/simple_viewer_nht.py
++++ b/examples/simple_viewer_nht.py
+@@ -270,7 +270,10 @@ def main(local_rank: int, world_rank, world_size: int, args):
+                 alpha = 1 - alpha
+             return apply_float_colormap(alpha, render_tab_state.colormap).cpu().numpy()
+
+-    server = viser.ViserServer(port=args.port, verbose=False)
++    server = viser.ViserServer(host="0.0.0.0", port=args.port, verbose=False)
++    public_host = os.environ.get("NHT_VIEWER_PUBLIC_HOST")
++    if public_host:
++        print(f"Open http://{public_host}:{server.get_port()}/", flush=True)
+     viewer = GsplatViewer(
+         server=server,
+         render_fn=viewer_render_fn,

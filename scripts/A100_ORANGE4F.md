@@ -126,3 +126,10 @@ the three directories after refinement begins. PNGs place the photograph on
 the left and the prediction on the right. The final aggregate metrics are in
 `stats/val_step119999.json`. Model checkpoints are saved at 7k, 30k, 60k and
 120k in `ckpts/`.
+
+From the activated `nht-a100` environment, start the saved-render gallery with
+`python scripts/view_a100_renders.py --port 8090`. Open the URL printed by the
+server and select the run. For an interactive 3D view of a saved model, run
+`bash scripts/view.sh --ckpt /path/to/ckpt_6999_rank0.pt --gpu 7 --port 8084`.
+Both listeners bind to `0.0.0.0`. When connecting through a different address,
+pass `--public-host SERVER_IP` to either command to set the printed link.

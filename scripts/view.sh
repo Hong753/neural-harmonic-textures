@@ -35,6 +35,7 @@ OUTPUT_DIR=""
 PORT=8080
 GPU=0
 NO_FUSED=0
+PUBLIC_HOST=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -42,6 +43,7 @@ while [[ $# -gt 0 ]]; do
         --output_dir) OUTPUT_DIR="$2";  shift 2 ;;
         --port)       PORT="$2";        shift 2 ;;
         --gpu)        GPU="$2";         shift 2 ;;
+        --public-host) PUBLIC_HOST="$2"; shift 2 ;;
         --no_fused)   NO_FUSED=1;       shift ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
@@ -60,6 +62,15 @@ if [[ -z "$OUTPUT_DIR" ]]; then
     OUTPUT_DIR="$(dirname "$(dirname "$CKPT")")"
 fi
 
+if [[ -z "$PUBLIC_HOST" ]]; then
+    read -r _ _ PUBLIC_HOST _ <<< "${SSH_CONNECTION:-}"
+    if [[ -z "$PUBLIC_HOST" || "$PUBLIC_HOST" == *:* ]]; then
+        PUBLIC_HOST="$(hostname -I | awk '{for (i=1; i<=NF; i++) if ($i ~ /^[0-9.]+$/) {print $i; exit}}')"
+    fi
+fi
+export NHT_VIEWER_PUBLIC_HOST="${PUBLIC_HOST:-$(hostname)}"
+bash "$SCRIPT_DIR/apply_local_patches.sh"
+
 args=(
     "$VIEWER"
     --ckpt "$CKPT"
@@ -77,6 +88,5 @@ echo "  Port:       $PORT"
 echo "  Output:     $OUTPUT_DIR"
 echo "  Kernel:     $([[ "$NO_FUSED" == "1" ]] && echo "two-stage (rasterize + tcnn)" || echo "fused (RGB/alpha, pinhole)")"
 echo "============================================"
-echo "Open http://localhost:$PORT in your browser"
 
 CUDA_VISIBLE_DEVICES="$GPU" python "${args[@]}"
