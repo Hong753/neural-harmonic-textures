@@ -9,6 +9,7 @@ pycolmap>=3.10
 viser
 imageio[ffmpeg]
 scipy
+splines
 scikit-learn
 tqdm
 torchmetrics==1.8.2

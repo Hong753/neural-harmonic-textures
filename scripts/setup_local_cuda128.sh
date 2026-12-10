@@ -66,6 +66,9 @@ if ! $rebuild_only; then
         'git+https://github.com/NVlabs/tiny-cuda-nn@3daa6e5b8b8e0fa17971a1a20acfbb3754494b38#subdirectory=bindings/torch'
 fi
 # Dependencies are installed explicitly above, including pinned tiny-cuda-nn.
+# Check viewer imports before the expensive renderer build; nerfview imports
+# splines even when the trainer's interactive viewer is disabled.
+python -c 'import nerfview; import splines'
 python -m pip install --no-build-isolation --no-deps -e ./gsplat
 python -m pip check
 python gsplat/examples/simple_trainer_nht.py default --help >/dev/null
