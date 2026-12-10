@@ -32,6 +32,7 @@ extra_args=()
 set +e
 python scripts/probe_local_training.py "$variant" \
     --source "$source_scene" --data-factor "$factor" --cap-max "$cap" \
+    --feature-adam "${FEATURE_ADAM:-gpu}" \
     --position-policy "${POSITION_POLICY:-free}" "${extra_args[@]}" \
     --stop-step "$steps" --eval-views "${EVAL_VIEWS:-16}" \
     --train-views "$train_views" 2>&1 | tee "$log_file"

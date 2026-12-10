@@ -345,3 +345,40 @@ Native 3DGS cloning, opacity resets, occlusion losses and LiDAR depth supervisio
 are separate from the positional schedule. CPU tests cover the schedule and
 LiDAR coordinate conversion. Alignment of an external scan and GPU memory
 at a higher cap must be measured on the training machine.
+
+### Fixed LiDAR at up to 20M points on Jarvis
+
+```bash
+conda activate nht &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+bash scripts/train_fixed_lidar20m.sh
+```
+
+The launcher reads `/data/colmap_scenes/orange4f`. If the prior indexed-LiDAR
+manifest exists, it checks candidate PLY files against its SHA-256. Without a
+manifest it accepts a lone scene `input.ply` by convention. To select a known
+aligned scan explicitly, set `LIDAR_PLY` to its absolute path. The PLY must
+use the same world coordinates as the raw COLMAP cameras. The training log
+reports the selected input and the actual number of anchors.
+
+Both caps are 20,000,000. Every input vertex is used up to that limit. Larger
+clouds are sampled once without replacement. Centers stay fixed for all
+30,000 updates. Fixed mode disables relocation, growth and position noise. Rotation,
+scale, opacity and appearance follow the no-opacity-penalty NHT schedule.
+The large50 position rate has no effect while XYZ is frozen. The run uses
+the same 300 training views at factor 2, evaluates the matched 16-view subset
+at 3k, 7k and 15k, and evaluates the entire held-out split at 30k.
+
+The fused CUDA renderer trains all 48 features per Gaussian. The launcher
+runs dense FP32 Adam for those features on CPU. At 20M points, host feature
+weights and the two Adam moments occupy 10.73 GiB of system RAM, in addition
+to scene data, checkpoints and temporary storage. This transfers a full
+feature gradient and updated weights each step. Throughput and GPU memory
+depend on the machine and on the visible geometry.
+
+The default output is
+`/data/3dgs_outputs/orange4f/3dgs_finetuning/nht_fixed_lidar20m_factor2_views300`.
+`probe.json` records the PLY, count and fixed-position schedule. Checkpoints
+are under `ckpts/`, validation metrics under `stats/`, and rendered
+comparisons under `renders/`.

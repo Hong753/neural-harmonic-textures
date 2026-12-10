@@ -121,6 +121,8 @@ def main():
     ap.add_argument("--lidar-ply", type=Path,
                     help="Raw point PLY aligned to the original COLMAP world frame")
     ap.add_argument("--position-policy", choices=("free", "fixed", "warmup"), default="free")
+    ap.add_argument("--feature-adam", choices=("gpu", "host"), default="gpu",
+                    help="Device for Adam updates to the 48 per-point NHT features")
     ap.add_argument("--scene-profile", choices=("nht", "large50", "large100"),
                     help="Position/scale learning rates; default large50 for warmup, nht otherwise")
     ap.add_argument("--result-dir", type=Path)
@@ -129,6 +131,8 @@ def main():
     ap.add_argument("--train-views", type=int, default=0,
                     help="Evenly spaced original train views; 0 keeps all views")
     args = ap.parse_args()
+    if args.feature_adam == "host" and args.position_policy != "fixed":
+        ap.error("Host feature Adam requires fixed centers and a constant population")
     if args.eval_views < 1:
         ap.error("eval-views must be positive")
     if args.train_views < 0:
@@ -156,6 +160,8 @@ def main():
         subset_suffix += f"_{args.position_policy}"
     if profile != "nht":
         subset_suffix += f"_{profile}"
+    if args.feature_adam == "host":
+        subset_suffix += "_hostadam"
     result = (args.result_dir or DEFAULT_OUTPUT_ROOT /
               f"nht_fused48_{args.cap_max}_factor{args.data_factor}_probe_"
               f"{args.variant}_{args.stop_step}{subset_suffix}").expanduser().resolve()
@@ -201,8 +207,9 @@ def main():
                 from nht_lidar_init import load_lidar_initialization
                 cloud, self.lidar_provenance = load_lidar_initialization(
                     lidar, parser.transform, init_cap, seed=42)
-                print(f"LiDAR initialization: {len(cloud.points):,} sampled vertices from {lidar}",
-                      flush=True)
+                print(f"LiDAR initialization: using {len(cloud.points):,} of "
+                      f"{self.lidar_provenance['source_vertex_count']:,} vertices from {lidar}. "
+                      "Computing nearest-neighbor scales.", flush=True)
             kwargs["cap_max"] = init_cap
             splats, optimizers = super().create_initial_splats(cloud, feature_module, **kwargs)
             if lidar is not None and not torch.isfinite(splats["scales"]).all():
@@ -267,6 +274,14 @@ def main():
     # The upstream Runner resets all RNGs to seed 42 before initializing.
     runner = ProbeRunner(0, 0, 1, cfg)
     initial_count = len(runner.splats["means"])
+    if args.feature_adam == "host":
+        from nht_host_feature_adam import HostFeatureAdam
+        host_gib = runner.splats["features"].numel() * 12 / (1024 ** 3)
+        print(f"Feature Adam on CPU: {host_gib:.2f} GiB of host RAM for FP32 "
+              "weights and two moments. The fused renderer runs on CUDA.", flush=True)
+        feature_adam = HostFeatureAdam.from_optimizer(runner.optimizers["features"])
+        runner.optimizers["features"] = feature_adam
+        runner.checkpoint_features = feature_adam.checkpoint_features
     if args.position_policy != "free":
         runner.position_policy = PositionPolicy(args.position_policy)
         means = runner.splats["means"].detach()
@@ -275,8 +290,7 @@ def main():
         initial_anchors = means.index_select(0, anchor_indices).clone()
         if args.position_policy == "warmup" and args.stop_step <= 7000:
             print("This probe ends during the fixed-position warmup.", flush=True)
-    # Select only after initialization: the initial 4M cloud, normalization,
-    # shader, poses and held-out split are identical to the full-view run.
+    # Subsetting views leaves the selected initial cloud and normalization intact.
     original_trainset = runner.trainset
     train_indices = select_training_indices(len(original_trainset), args.train_views)
     selection_path = None
@@ -308,7 +322,7 @@ def main():
         "mcmc_cap": args.cap_max, "position_policy": args.position_policy,
         "scene_profile": profile, "scene_scale": float(runner.scene_scale),
         "base_means_lr": cfg.means_lr, "means_lr_times_scene_scale": cfg.means_lr * float(runner.scene_scale),
-        "scales_lr": cfg.scales_lr,
+        "scales_lr": cfg.scales_lr, "feature_adam": args.feature_adam,
         "stop_step": args.stop_step, "schedule_max_steps": cfg.max_steps,
         "opacity_reg": cfg.opacity_reg, "seed": 42,
         "train_views": len(runner.trainset), "evaluation_is_subset": not full_schedule,

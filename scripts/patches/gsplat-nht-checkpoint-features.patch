@@ -1,0 +1,25 @@
+--- a/examples/simple_trainer_nht.py
++++ b/examples/simple_trainer_nht.py
+@@ -1469,9 +1469,11 @@
+                 # runs in fp16
+                 splats_state = dict(self.splats.state_dict())
+                 if "features" in splats_state:
+-                    splats_state["features"] = (
+-                        splats_state["features"].detach().to(torch.float16)
+-                    )
++                    snapshot = getattr(self, "checkpoint_features", None)
++                    if snapshot is None:
++                        splats_state["features"] = splats_state["features"].detach().to(torch.float16)
++                    else:
++                        splats_state["features"] = snapshot()
+                 data = {"step": step, "splats": splats_state}
+                 if cfg.pose_opt:
+                     if world_size > 1:
+@@ -1508,6 +1510,7 @@
+                 torch.save(
+                     data, f"{self.ckpt_dir}/ckpt_{step}_rank{self.world_rank}.pt"
+                 )
++                del data, splats_state
+ 
+             if (
+                 step in [i - 1 for i in cfg.ply_steps] or step == max_steps - 1
