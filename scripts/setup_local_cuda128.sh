@@ -22,11 +22,8 @@ if Path(sys.prefix).resolve() != Path(prefix).resolve() or sys.version_info[:2] 
 print(f"Installing into {sys.prefix}", flush=True)
 PY
 source scripts/local_cuda128_env.sh
-export CC="${CC:-gcc}"
-export CXX="${CXX:-g++}"
-command -v "$CC" >/dev/null
-command -v "$CXX" >/dev/null
 echo "Using existing CUDA $NHT_CUDA_VERSION toolkit: $CUDA_HOME"
+source scripts/select_cuda_host_compilers.sh
 echo "Host compilers: $CC ($("$CC" -dumpversion)), $CXX ($("$CXX" -dumpversion))"
 if [[ -n "${CUDA_INC_PATH:-}" ]]; then
     echo "CUDA extension headers: $CUDA_INC_PATH"

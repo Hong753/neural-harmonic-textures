@@ -39,10 +39,12 @@ cd ~/neural-harmonic-textures &&
 NHT_CUDA_VERSION=12.6 bash scripts/setup_a100.sh --resume-extensions
 ```
 
-The installer uses the target include directory for Conda's split CUDA
-layout and prints its path. The retry installs the native extensions
-and runs the same CUDA check. A failed tinycudann build retains its full log
-at the path printed in the terminal.
+Setup tests the active host compilers with `nvcc` and tries installed GCC/G++
+pairs if that test fails. This lets a CUDA 12.6 build use the system compilers
+when Conda has activated GCC 14. Look for `Host compilers` to see the selected
+pair. The retry builds the native extensions and runs the CUDA check. To choose
+the GPU for this check, prefix the setup command with `CUDA_VISIBLE_DEVICES=4`,
+substituting an available A100 ID.
 
 ## Train
 
