@@ -3,6 +3,10 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --resume-extensions ) ]]; then
+    echo 'Usage: bash scripts/setup_a100.sh [--resume-extensions]' >&2
+    exit 2
+fi
 if [[ -z "${CONDA_PREFIX:-}" || "${CONDA_DEFAULT_ENV:-base}" == base ]]; then
     echo 'Activate a dedicated Python 3.11 conda environment (e.g. nht-a100) first.' >&2
     exit 1
@@ -24,6 +28,6 @@ if ! source scripts/local_cuda128_env.sh 2>/dev/null; then
     source scripts/local_cuda128_env.sh
 fi
 
-bash scripts/setup_local_cuda128.sh
+bash scripts/setup_local_cuda128.sh "$@"
 python scripts/check_nht_cuda.py --output "$CONDA_PREFIX/nht_cuda_check.json"
 echo "CUDA forward, backward and inference check completed. Report: $CONDA_PREFIX/nht_cuda_check.json"

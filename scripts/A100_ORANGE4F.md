@@ -26,6 +26,20 @@ GPU, and checks the fused forward, backward and inference kernels on a small
 synthetic scene. It uses an available CUDA 12.8 compiler or installs the 12.8.1
 toolkit in the active environment. The driver must support that toolkit.
 
+If setup reached the tinycudann build and failed, pull the latest changes
+and resume in the same environment:
+
+```bash
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+conda run --no-capture-output -n nht-a100 bash scripts/setup_a100.sh --resume-extensions
+```
+
+The installer uses the target include directory for Conda's split CUDA
+layout and prints its path. The retry installs the native extensions
+and runs the same CUDA check. A failed tinycudann build retains its full log
+at the path printed in the terminal.
+
 ## Train
 
 Run each command in a separate terminal on the same server.

@@ -21,6 +21,17 @@ nht_select_cuda128() {
     fi
     export CUDA_HOME="$toolkit"
     export PATH="$CUDA_HOME/bin:$PATH"
+    # NVIDIA's Linux conda packages put development headers and libraries
+    # under targets/, while torch CUDAExtension also searches CUDA_HOME/include.
+    local target="$CUDA_HOME/targets/$(uname -m)-linux"
+    if [[ ! -f "$CUDA_HOME/include/cuda_runtime_api.h" && -f "$target/include/cuda_runtime_api.h" ]]; then
+        export CUDA_INC_PATH="$target/include"
+        if [[ -d "$target/include/cccl" && ! -f "$target/include/nv/target" ]]; then
+            export CPATH="$target/include/cccl${CPATH:+:$CPATH}"
+        fi
+        # The driver stub is for the linker only. Runtime loads the real driver.
+        export LIBRARY_PATH="$target/lib:$target/lib/stubs${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    fi
     export MAX_JOBS="${MAX_JOBS:-2}"
     export BUILD_EXPERIMENTAL=0
 }

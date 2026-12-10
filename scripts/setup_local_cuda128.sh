@@ -3,13 +3,10 @@
 set -euo pipefail
 NHT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$NHT_ROOT"
-rebuild_only=false
-if [[ $# -gt 1 ]] || [[ $# -eq 1 && "$1" != --gsplat-only ]]; then
-    echo 'Usage: bash scripts/setup_local_cuda128.sh [--gsplat-only]' >&2
+mode="${1:-full}"
+if [[ $# -gt 1 || ( "$mode" != full && "$mode" != --gsplat-only && "$mode" != --resume-extensions ) ]]; then
+    echo 'Usage: bash scripts/setup_local_cuda128.sh [--gsplat-only|--resume-extensions]' >&2
     exit 2
-fi
-if [[ "${1:-}" == --gsplat-only ]]; then
-    rebuild_only=true
 fi
 
 python - <<'PY'
@@ -25,11 +22,15 @@ if Path(sys.prefix).resolve() != Path(prefix).resolve() or sys.version_info[:2] 
 print(f"Installing into {sys.prefix}", flush=True)
 PY
 source scripts/local_cuda128_env.sh
-command -v gcc >/dev/null
-command -v g++ >/dev/null
-export CC="$(command -v gcc)"
-export CXX="$(command -v g++)"
+export CC="${CC:-gcc}"
+export CXX="${CXX:-g++}"
+command -v "$CC" >/dev/null
+command -v "$CXX" >/dev/null
 echo "Using existing toolkit: $CUDA_HOME"
+echo "Host compilers: $CC ($("$CC" -dumpversion)), $CXX ($("$CXX" -dumpversion))"
+if [[ -n "${CUDA_INC_PATH:-}" ]]; then
+    echo "CUDA extension headers: $CUDA_INC_PATH"
+fi
 
 # Keep the renderer at the superproject's recorded commit.
 git submodule update --init --recursive
@@ -41,7 +42,7 @@ expected_gsplat="$(git ls-tree HEAD gsplat | awk '{print $3}')"
 
 bash scripts/apply_local_patches.sh
 
-if ! $rebuild_only; then
+if [[ "$mode" == full ]]; then
     python -m pip install 'setuptools==78.1.1' wheel ninja
     python -m pip install torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cu128
 fi
@@ -59,11 +60,42 @@ export TORCH_CUDA_ARCH_LIST="$(python -c 'import torch; print(";".join(sorted({"
 export TCNN_CUDA_ARCHITECTURES="$(python -c 'import torch; print(";".join(sorted({"%d%d" % torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count())})))')"
 echo "Building for CUDA architectures: $TORCH_CUDA_ARCH_LIST; parallel jobs: $MAX_JOBS"
 
-if ! $rebuild_only; then
+if [[ "$mode" == full ]]; then
     python -m pip install -r scripts/requirements-local.txt
+fi
+if [[ "$mode" != --gsplat-only ]]; then
     python -m pip install --no-build-isolation \
-        'git+https://github.com/rahul-goel/fused-ssim@a7c48d6dd7ac6dc39a7958c7c4452e0b10418f38' \
-        'git+https://github.com/NVlabs/tiny-cuda-nn@3daa6e5b8b8e0fa17971a1a20acfbb3754494b38#subdirectory=bindings/torch'
+        'git+https://github.com/rahul-goel/fused-ssim@a7c48d6dd7ac6dc39a7958c7c4452e0b10418f38'
+    tcnn_log="$(mktemp -t nht-tinycudann.XXXXXXXX.log)"
+    echo "tinycudann build log: $tcnn_log"
+    if python -m pip --log "$tcnn_log" install --no-build-isolation \
+        'git+https://github.com/NVlabs/tiny-cuda-nn@3daa6e5b8b8e0fa17971a1a20acfbb3754494b38#subdirectory=bindings/torch'; then
+        rm -f "$tcnn_log"
+    else
+        echo "tinycudann failed. Compiler diagnostics from $tcnn_log:" >&2
+        grep -im 10 -E 'FAILED: |fatal error|: error:| error #[0-9]+| error:|nvcc fatal|ptxas fatal|killed|no space left on device|cannot find -l' "$tcnn_log" >&2 || true
+        exit 1
+    fi
+    if [[ -n "${CUDA_INC_PATH:-}" && ! -f "$CUDA_HOME/include/cuda_fp16.h" ]]; then
+        # The pinned TCNN setup copies these CUDA headers from ../include
+        # relative to nvcc. Supply the same RTC files for the split layout.
+        python - <<'PY'
+from importlib.metadata import distribution
+import os
+from pathlib import Path
+import shutil
+
+include = Path(os.environ["CUDA_INC_PATH"])
+rtc = distribution("tinycudann").locate_file("tinycudann/rtc/include")
+for name in ("cuda_fp16.h", "vector_types.h"):
+    if not (include / name).is_file():
+        raise SystemExit(f"CUDA development header missing: {include / name}")
+for pattern in ("cuda_fp16*", "vector*"):
+    for header in include.glob(pattern):
+        if header.is_file():
+            shutil.copy2(header, rtc / header.name)
+PY
+    fi
 fi
 # Dependencies are installed explicitly above, including pinned tiny-cuda-nn.
 # Check viewer imports before the expensive renderer build; nerfview imports
