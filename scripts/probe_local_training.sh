@@ -22,6 +22,7 @@ export CUDA_VISIBLE_DEVICES="${GPU:-0}"
 export PYTHONUNBUFFERED=1
 log_dir="$(mktemp -d -t nht-probe.XXXXXXXX)"
 log_file="$log_dir/training.log"
+echo "Live training log: $log_file"
 export NHT_PROBE_RESULT_FILE="$log_dir/result-path"
 extra_args=()
 [[ -z "${RESULT_DIR:-}" ]] || extra_args+=(--result-dir "$RESULT_DIR")
@@ -30,10 +31,19 @@ extra_args=()
 [[ -z "${LIDAR_PLY:-}" ]] || extra_args+=(--lidar-ply "$LIDAR_PLY")
 [[ "${COLMAP_LIDAR:-0}" != 1 ]] || extra_args+=(--colmap-lidar)
 [[ -z "${SCENE_PROFILE:-}" ]] || extra_args+=(--scene-profile "$SCENE_PROFILE")
+[[ -z "${REFINE_STOP:-}" ]] || extra_args+=(--refine-stop "$REFINE_STOP")
+if [[ "${UNCAPPED:-0}" == 1 ]]; then
+    extra_args+=(--uncapped)
+else
+    extra_args+=(--cap-max "$cap")
+fi
 set +e
 python scripts/probe_local_training.py "$variant" \
-    --source "$source_scene" --data-factor "$factor" --cap-max "$cap" \
+    --source "$source_scene" --data-factor "$factor" \
     --feature-adam "${FEATURE_ADAM:-gpu}" \
+    --max-steps "${MAX_STEPS:-30000}" --color-refine-steps "${COLOR_REFINE_STEPS:-3000}" \
+    --warmup-steps "${WARMUP_STEPS:-7000}" --ramp-steps "${RAMP_STEPS:-2000}" \
+    --refine-every "${REFINE_EVERY:-100}" \
     --position-policy "${POSITION_POLICY:-free}" "${extra_args[@]}" \
     --stop-step "$steps" --eval-views "${EVAL_VIEWS:-16}" \
     --train-views "$train_views" 2>&1 | tee "$log_file"

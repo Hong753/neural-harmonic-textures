@@ -1,0 +1,89 @@
+# Orange4F on three 80 GB A100s
+
+These independent runs use all native LiDAR rows in the registered COLMAP model
+at `/data/colmap_scenes/orange4f`. All start from the same 17,461,276 points
+reported for this scene, with seed 42 and GPU Adam. Initialization reads the raw
+scene directly. There is no configured maximum Gaussian count.
+
+## Set up the server
+
+```bash
+cd ~
+if [ ! -d neural-harmonic-textures/.git ]; then
+    git clone --branch experiment/orange4f-local \
+      https://github.com/Hong753/neural-harmonic-textures.git
+fi
+cd ~/neural-harmonic-textures
+git fetch origin
+git switch experiment/orange4f-local && git pull --ff-only
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate nht-a100 || { conda create -y -n nht-a100 python=3.11 pip && conda activate nht-a100; }
+bash scripts/setup_a100.sh
+```
+
+Setup uses PyTorch 2.9.1+cu128, builds gsplat and tiny-cuda-nn for the visible
+GPU, and checks the fused forward, backward and inference kernels on a small
+synthetic scene. It uses an available CUDA 12.8 compiler or installs the 12.8.1
+toolkit in the active environment. The driver must support that toolkit.
+
+## Train
+
+Run each command in a separate terminal on the same server.
+
+```bash
+cd ~/neural-harmonic-textures && conda run --no-capture-output -n nht-a100 bash scripts/train_a100_orange4f.sh fixed
+```
+
+```bash
+cd ~/neural-harmonic-textures && conda run --no-capture-output -n nht-a100 bash scripts/train_a100_orange4f.sh discrete
+```
+
+```bash
+cd ~/neural-harmonic-textures && conda run --no-capture-output -n nht-a100 bash scripts/train_a100_orange4f.sh continuous
+```
+
+| GPU | Center and population updates |
+| --- | --- |
+| 0 · fixed | Keep one Gaussian at each original LiDAR position for all updates. |
+| 1 · discrete | Prune, then clone appearance and shape onto vacant measured LiDAR rows near selected parents. Each row supports at most one active Gaussian. Surviving centers stay fixed. |
+| 2 · continuous | Begin with fixed centers. After warmup, optimize XYZ and allow clones at continuous positions around selected parents. Use the same refinement clock and pruning criterion as GPU 1. |
+
+All three use the full 2048×1536 RGB images and the existing filename-sorted
+split (3,096 train / 443 held out). The 120,000 one-view updates give about
+38.8 passes through training. NHT uses 48 harmonic features, a 3-layer
+128-wide RGB decoder, and GPU Adam. Feature and decoder learning rates start
+at 0.015 and 0.00068 and decay by cosine to 10% of those values. The scale,
+rotation and opacity learning rates are 0.005, 0.001 and 0.05. Opacity
+regularization is zero, following the Orange4F ablation, and the initial
+scale regularizer is 0.005. The last 12,000 updates train appearance only.
+
+On GPU 2, XYZ stays fixed through 7,000 updates. Updates 7,001 through
+9,000 ramp the position learning rate to `3.2e-6 × scene_scale` (1/50 of
+the NHT base rate). It then decays exponentially until the global color-only
+phase. On both adaptive runs the 9,000-update event only prunes. Later
+opportunities to prune and clone occur every 2,000 updates through 79,000.
+Pruning removes rows at opacity ≤0.005, retaining one survivor if all rows
+qualify. Cloning ranks sampled surviving parents using Adam's running mean
+of squared opacity gradients and budgets up to 1% of surviving points per event.
+GPU 1 searches nearby vacancies freed at earlier events, accepting a child
+within three times the parent's largest Gaussian scale. GPU 2 places a
+child half a scale along the parent's longest principal axis, then trains
+its position. These two policies use fewer clones if eligible parents or
+vacancies are scarce. They replace upstream MCMC relocation and position noise.
+
+## Inspect results
+
+The default root is
+`/data/3dgs_outputs/orange4f/3dgs_finetuning/a100_nht_native120k`, with
+subdirectories `fixed/`, `discrete/` and `continuous/`. To place all runs
+on another volume, set the same `OUTPUT_ROOT` in each terminal. Logs include
+actual population changes. On GPU 1, `lidar_row_indices.npy` maps the final
+checkpoint rows back to zero-based LiDAR rows sorted by COLMAP point ID.
+
+Each run renders the same 16 training and held-out views at 1k, 3k, 7k,
+15k, 30k, 60k and 90k. At 120k it evaluates all held-out views and reports
+the same subset too. Compare `renders/val_subset_step14999_0000.png` across
+the three directories after refinement begins. PNGs place the photograph on
+the left and the prediction on the right. The final aggregate metrics are in
+`stats/val_step119999.json`. Model checkpoints are saved at 7k, 30k, 60k and
+120k in `ckpts/`.

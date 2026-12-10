@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a fresh NHT experiment from COLMAP for up to 30,000 updates."""
+"""Run a fresh NHT probe or full training schedule from COLMAP."""
 
 from __future__ import annotations
 
@@ -43,8 +43,13 @@ def make_probe_config(defaults, variant, result, stop_step):
                                                 min(1500, stop_step), stop_step}),
                eval_steps=[stop_step])
     if stop_step == cfg["max_steps"]:
-        cfg["eval_steps"] = [3000, 7000, 15000, stop_step]
-        cfg["save_steps"] = list(cfg["eval_steps"])
+        eval_steps = [3000, 7000, 15000]
+        save_steps = eval_steps
+        if stop_step > 30_000:
+            eval_steps = [1000, 3000, 7000, 15000, 30000, 60000, 90000]
+            save_steps = [7000, 30000, 60000]
+        cfg["eval_steps"] = [n for n in eval_steps if n < stop_step] + [stop_step]
+        cfg["save_steps"] = [n for n in save_steps if n < stop_step] + [stop_step]
     return cfg
 
 
@@ -116,14 +121,26 @@ def main():
     ap.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
     ap.add_argument("--data-cache", type=Path)
     ap.add_argument("--data-factor", type=int, default=2)
-    ap.add_argument("--cap-max", type=int, default=4_000_000)
+    capacity = ap.add_mutually_exclusive_group()
+    capacity.add_argument("--cap-max", type=int, default=4_000_000)
+    capacity.add_argument("--uncapped", action="store_true",
+                          help="Initialize all native LiDAR points and impose no population ceiling")
     ap.add_argument("--init-cap", type=int, help="Maximum initial points; default is cap-max")
     cloud_source = ap.add_mutually_exclusive_group()
     cloud_source.add_argument("--lidar-ply", type=Path,
                               help="Raw point PLY aligned to the original COLMAP world frame")
     cloud_source.add_argument("--colmap-lidar", action="store_true",
                               help="Use the native COLMAP points3D table as the LiDAR cloud")
-    ap.add_argument("--position-policy", choices=("free", "fixed", "warmup"), default="free")
+    ap.add_argument("--position-policy", default="free",
+                    choices=("free", "fixed", "warmup", "fixed-split", "warmup-split"))
+    ap.add_argument("--max-steps", type=int, default=30_000,
+                    help="Training budget used by the LR schedulers")
+    ap.add_argument("--warmup-steps", type=int, default=7000)
+    ap.add_argument("--ramp-steps", type=int, default=2000)
+    ap.add_argument("--color-refine-steps", type=int, default=3000)
+    ap.add_argument("--refine-every", type=int, default=100)
+    ap.add_argument("--refine-stop", type=int,
+                    help="Exclusive global stop for densification and MCMC noise")
     ap.add_argument("--feature-adam", choices=("gpu", "host"), default="gpu",
                     help="Device for Adam updates to the 48 per-point NHT features")
     ap.add_argument("--scene-profile", choices=("nht", "large50", "large100"),
@@ -134,28 +151,45 @@ def main():
     ap.add_argument("--train-views", type=int, default=0,
                     help="Evenly spaced original train views; 0 keeps all views")
     args = ap.parse_args()
+    split_growth = args.position_policy in ("fixed-split", "warmup-split")
+    warmup = args.position_policy in ("warmup", "warmup-split")
     if args.feature_adam == "host" and args.position_policy != "fixed":
         ap.error("Host feature Adam requires fixed centers and a constant population")
+    if split_growth and not args.uncapped:
+        ap.error("the matched LiDAR split policies require --uncapped")
+    if args.uncapped and (not args.colmap_lidar or args.init_cap is not None
+                          or args.position_policy not in ("fixed", "fixed-split", "warmup-split")):
+        ap.error("uncapped requires --colmap-lidar with fixed or a matched split policy and no init-cap")
+    if not 0 < args.stop_step <= args.max_steps:
+        ap.error("stop-step must be between 1 and max-steps inclusive")
+    if not 0 <= args.color_refine_steps < args.max_steps:
+        ap.error("color-refine-steps must be in [0, max-steps)")
+    if args.warmup_steps < 0 or args.ramp_steps < 1 or args.refine_every < 1:
+        ap.error("warmup-steps must be nonnegative; ramp-steps and refine-every must be positive")
+    if warmup and args.warmup_steps + args.ramp_steps >= args.max_steps:
+        ap.error("the center LR ramp must finish before max-steps")
+    strategy_origin = args.warmup_steps if warmup or split_growth else 0
+    if args.refine_stop is not None and not strategy_origin < args.refine_stop <= args.max_steps:
+        ap.error("refine-stop must follow the refinement clock origin and be at most max-steps")
     if args.eval_views < 1:
         ap.error("eval-views must be positive")
     if args.train_views < 0:
         ap.error("train-views must be nonnegative")
-    if args.data_factor < 1 or args.cap_max < 4:
+    cap_max = None if args.uncapped else args.cap_max
+    if args.data_factor < 1 or (cap_max is not None and cap_max < 4):
         ap.error("data-factor must be positive and cap-max at least 4")
-    init_cap = args.cap_max if args.init_cap is None else args.init_cap
-    if not 4 <= init_cap <= args.cap_max:
+    init_cap = cap_max if args.init_cap is None else args.init_cap
+    if cap_max is not None and not 4 <= init_cap <= cap_max:
         ap.error("init-cap must be between 4 and cap-max")
-    profile = args.scene_profile or ("large50" if args.position_policy == "warmup" else "nht")
+    profile = args.scene_profile or ("large50" if warmup else "nht")
     lidar = args.lidar_ply.expanduser().resolve() if args.lidar_ply is not None else None
     if lidar is not None and not lidar.is_file():
         ap.error(f"Aligned LiDAR PLY does not exist: {lidar}")
-    if not 0 < args.stop_step <= 30_000:
-        ap.error("stop-step must be between 1 and 30000 inclusive")
     source = args.source.expanduser().resolve()
     cache = (args.data_cache or Path("/data/nht_cache") / source.name /
              f"factor{args.data_factor}").expanduser().resolve()
     subset_suffix = f"_views{args.train_views}" if args.train_views else ""
-    if init_cap != args.cap_max:
+    if init_cap != cap_max:
         subset_suffix += f"_init{init_cap}"
     if lidar is not None:
         subset_suffix += "_lidar"
@@ -166,7 +200,7 @@ def main():
     if args.feature_adam == "host":
         subset_suffix += "_hostadam"
     result = (args.result_dir or DEFAULT_OUTPUT_ROOT /
-              f"nht_fused48_{args.cap_max}_factor{args.data_factor}_probe_"
+              f"nht_fused48_{cap_max if cap_max is not None else 'uncapped'}_factor{args.data_factor}_probe_"
               f"{args.variant}_{args.stop_step}{subset_suffix}").expanduser().resolve()
     if result.exists():
         raise FileExistsError(f"Output exists; choose a fresh --result-dir: {result}")
@@ -184,11 +218,16 @@ def main():
     from gsplat.strategy import MCMCStrategy
     from nht_position_policy import PositionPolicy
 
+    # The fixed/split policies bypass stock MCMC entirely in uncapped runs.
+    strategy = MCMCStrategy(cap_max=cap_max, refine_every=args.refine_every, verbose=True)
+    if args.refine_stop is not None:
+        strategy.refine_stop_iter = args.refine_stop - strategy_origin
+        strategy.noise_injection_stop_iter = strategy.refine_stop_iter
     defaults = Config(
         data_dir=str(dataset), data_factor=args.data_factor,
-        native_images_factor=True, test_every=8, max_steps=30_000,
-        strategy=MCMCStrategy(cap_max=args.cap_max, verbose=True),
-        deferred_opt_feature_dim=48, color_refine_steps=3000,
+        native_images_factor=True, test_every=8, max_steps=args.max_steps,
+        strategy=strategy,
+        deferred_opt_feature_dim=48, color_refine_steps=args.color_refine_steps,
         num_workers=2, load_exposure=False, disable_video=True,
     )
     profile_rates(defaults, profile)
@@ -220,7 +259,11 @@ def main():
                     "path": str(path), "source_vertex_count": count,
                     "colmap_to_training": parser.transform.tolist(),
                 }
-                print(f"LiDAR initialization: using {min(count, init_cap):,} of {count:,} "
+                selected = count if init_cap is None else min(count, init_cap)
+                self.lidar_provenance["sampling"] = (
+                    "all_native_rows_ordered_by_colmap_id" if selected == count else "uniform_without_replacement"
+                )
+                print(f"LiDAR initialization: using {selected:,} of {count:,} "
                       f"native COLMAP points from {path}. Computing nearest-neighbor scales.",
                       flush=True)
             kwargs["cap_max"] = init_cap
@@ -232,7 +275,10 @@ def main():
             return splats, optimizers
 
         def eval(self, step, stage="val"):
-            if args.position_policy == "fixed" or (args.position_policy == "warmup" and step < 7000):
+            centers_fixed = not warmup or step < args.warmup_steps
+            if split_growth and centers_fixed:
+                self.lidar_growth.verify(self)
+            elif centers_fixed and args.position_policy in ("fixed", "warmup"):
                 checked = self.splats["means"].detach().index_select(0, anchor_indices)
                 if len(self.splats["means"]) != initial_count or not torch.equal(checked, initial_anchors):
                     raise RuntimeError("Centers or population changed during the fixed-position phase")
@@ -270,11 +316,12 @@ def main():
                 finally:
                     self.valset = fixed_valset
 
-    print(f"Probe {args.variant}: {args.stop_step} updates of the original "
+    print(f"Training {args.variant}: {args.stop_step} updates of the "
           f"{cfg.max_steps}-step schedule; opacity_reg={cfg.opacity_reg}", flush=True)
     print(f"Fresh initialization; outputs: {result}", flush=True)
-    print(f"Initial point cap {init_cap:,}, MCMC cap {args.cap_max:,}, "
-          f"centers={args.position_policy}, scene profile={profile}", flush=True)
+    limit = (f"Initial point cap {init_cap:,}, MCMC cap {cap_max:,}" if cap_max is not None
+             else "All native LiDAR points at initialization, uncapped population")
+    print(f"{limit}, centers={args.position_policy}, scene profile={profile}", flush=True)
     # Exclusive directory creation prevents an accidental rerun overwriting data.
     result.mkdir(parents=True, exist_ok=False)
     # Pass the actual output path back to the shell logger when auto-naming.
@@ -298,13 +345,41 @@ def main():
         runner.optimizers["features"] = feature_adam
         runner.checkpoint_features = feature_adam.checkpoint_features
     if args.position_policy != "free":
-        runner.position_policy = PositionPolicy(args.position_policy)
+        class SplitPositionPolicy(PositionPolicy):
+            def allow_mcmc(self, step):
+                # Both split variants use the same adaptive split. MCMC relocation
+                # and position noise would introduce a second treatment on GPU 2.
+                return False
+
+        policy_cls = SplitPositionPolicy if split_growth else PositionPolicy
+        runner.position_policy = policy_cls("warmup" if warmup else "fixed",
+                                            freeze_steps=args.warmup_steps, ramp_steps=args.ramp_steps)
         means = runner.splats["means"].detach()
         anchor_indices = torch.arange(0, initial_count, max(1, (initial_count + 1023)//1024),
                                       device=means.device)
         initial_anchors = means.index_select(0, anchor_indices).clone()
-        if args.position_policy == "warmup" and args.stop_step <= 7000:
+        if warmup and args.stop_step <= args.warmup_steps:
             print("This probe ends during the fixed-position warmup.", flush=True)
+    if split_growth:
+        from nht_discrete_lidar import LidarSplitGrowth
+        runner.lidar_growth = LidarSplitGrowth(
+            runner.parser.points, mode="continuous" if warmup else "discrete",
+            seed=42, fraction=0.01, min_opacity=cfg.strategy.min_opacity,
+        )
+
+        def after_position_update(step):
+            update = step + 1
+            if update == args.stop_step and args.position_policy == "fixed-split":
+                # The trainer saved this update's checkpoint before the optimizer
+                # step. Its topology still matches until the growth callback below.
+                np.save(result / "lidar_row_indices.npy", runner.lidar_growth.active_ids, allow_pickle=False)
+            since_warmup = update - strategy_origin
+            if (0 < since_warmup < cfg.strategy.refine_stop_iter
+                    and since_warmup % cfg.strategy.refine_every == 0
+                    and step < cfg.max_steps - cfg.color_refine_steps):
+                runner.lidar_growth.grow(runner, step=update)
+
+        runner.after_position_update = after_position_update
     # Subsetting views leaves the selected initial cloud and normalization intact.
     original_trainset = runner.trainset
     train_indices = select_training_indices(len(original_trainset), args.train_views)
@@ -334,11 +409,15 @@ def main():
         "initialization": "aligned_lidar_ply" if lidar else "colmap_points3D", "variant": args.variant,
         "lidar": runner.lidar_provenance,
         "initial_point_cap": init_cap, "initial_points": initial_count,
-        "mcmc_cap": args.cap_max, "position_policy": args.position_policy,
+        "mcmc_cap": cap_max, "position_policy": args.position_policy,
         "scene_profile": profile, "scene_scale": float(runner.scene_scale),
         "base_means_lr": cfg.means_lr, "means_lr_times_scene_scale": cfg.means_lr * float(runner.scene_scale),
         "scales_lr": cfg.scales_lr, "feature_adam": args.feature_adam,
         "stop_step": args.stop_step, "schedule_max_steps": cfg.max_steps,
+        "save_steps": cfg.save_steps, "color_refine_updates": cfg.color_refine_steps,
+        "refine_every": cfg.strategy.refine_every, "strategy_clock_origin": strategy_origin,
+        "refine_stop_local": cfg.strategy.refine_stop_iter,
+        "noise_stop_local": cfg.strategy.noise_injection_stop_iter,
         "opacity_reg": cfg.opacity_reg, "seed": 42,
         "train_views": len(runner.trainset), "evaluation_is_subset": not full_schedule,
         "original_train_views": len(original_trainset),
@@ -351,6 +430,9 @@ def main():
     }
     if args.position_policy != "free":
         metadata["position_schedule"] = runner.position_policy.metadata(runner)
+    if split_growth:
+        metadata["position_schedule"]["mcmc_clock_origin"] = None
+        metadata["lidar_split_growth"] = runner.lidar_growth.metadata()
     if full_schedule:
         seen_indices = select_training_indices(len(runner.trainset), args.eval_views)
         seen_train_views = torch.utils.data.Subset(runner.trainset, seen_indices)
@@ -375,6 +457,13 @@ def main():
     finally:
         runner.writer.close()
     metadata["final_health"] = health_report(runner.splats, cfg.strategy.min_opacity)
+    if split_growth:
+        metadata["lidar_split_growth"] = runner.lidar_growth.metadata()
+    if args.position_policy == "fixed-split":
+        metadata["final_lidar_row_indices"] = {
+            "file": "lidar_row_indices.npy",
+            "indexing": "zero_based_parser_rows_sorted_by_colmap_point_id",
+        }
     meta_path.write_text(json.dumps(metadata, indent=2) + "\n")
     print("Final health:", json.dumps(metadata["final_health"]), flush=True)
     print(f"Finished {args.stop_step} updates. Results: {result}", flush=True)

@@ -1,0 +1,11 @@
+--- a/examples/simple_trainer_nht.py
++++ b/examples/simple_trainer_nht.py
+@@ -1585,6 +1585,8 @@
+                 optimizer.step()
+                 optimizer.zero_grad(set_to_none=True)
+             self._update_ema(step)
++            if hasattr(self, "after_position_update"):
++                self.after_position_update(step)
+             for optimizer in self.post_processing_optimizers:
+                 optimizer.step()
+                 optimizer.zero_grad(set_to_none=True)
