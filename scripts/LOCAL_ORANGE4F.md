@@ -2,7 +2,7 @@
 
 This workflow uses the existing CUDA 12.8 toolkit and a separate Anaconda
 environment. It runs the pinned upstream NHT model and renderer, with 48
-features, fused training, a 1,000,000-Gaussian cap, full-resolution images,
+features, fused training, a 4,000,000-Gaussian cap, half-resolution images,
 and the upstream MCMC strategy. It is the current release's practical
 configuration, not a reproduction of the paper's higher-capacity 64-feature benchmark.
 
@@ -58,6 +58,11 @@ The initial points come from COLMAP `points3D.bin` or `points3D.txt`; a separate
 down to the requested cap if necessary. If the checker reports missing or
 placeholder points, stop and adapt the raw cloud before training.
 
+Orange4F has 17,461,276 COLMAP points, so this configuration starts with four
+million sampled Gaussians. The cap is explicit and preserves the upstream
+MCMC policy. Image resizing reduces rendering memory, not Gaussian/Adam state
+storage. Fitting this new configuration in 16 GB still needs local validation.
+
 Training uses filename-sorted images, holding out indices 0, 8, 16, ... . This
 differs from the earlier sharp stride-3 Orange4F suite. Comparing against that
 suite requires matching its saved split and initialization in a subsequent
@@ -70,29 +75,46 @@ bash scripts/train_local_orange4f.sh smoke
 ```
 
 The smoke test runs 700 steps, including the first MCMC population update and
-held-out evaluation. It uses full resolution, 48 features and the same cap as
-the full run. Its last save is `ckpt_699_rank0.pt`. A successful smoke test
-does not guarantee final peak memory if the population has not reached its cap.
+held-out evaluation. It uses half resolution, 48 features and the same cap as
+the full run. Its last save is `ckpt_699_rank0.pt`. Actual peak memory also
+depends on the views and primitive footprints encountered during training.
 
 ```bash
-bash scripts/train_local_orange4f.sh train
+CAP_MAX=4000000 DATA_FACTOR=2 bash scripts/train_local_orange4f.sh train
 ```
 
 The full run starts fresh for 30,000 steps, with evaluation and saves at
 7k/15k/30k. It retains the upstream final 3,000-step color-only refinement.
+For the 2048x1536 Orange4F images, factor 2 produces 1024x768 inputs. The
+launcher creates a reusable lossless PNG image cache outside the source scene,
+with an overall resizing progress bar, and passes `--native_images_factor` to
+the upstream loader. Original images, intrinsics and camera poses stay intact;
+the loader scales the intrinsics for the resized images. Cache preparation is
+resumable, and another run can reuse the completed cache.
+
 The embedded viewer listens on port 8080: open http://localhost:8080 .
 The upstream trainer keeps the viewer alive after training; Ctrl+C then exits
 the viewer. Outputs and logs are outside the dataset:
 
 ```text
-/data/3dgs_outputs/orange4f/3dgs_finetuning/nht_fused48_1000000_smoke/
-/data/3dgs_outputs/orange4f/3dgs_finetuning/nht_fused48_1000000_train/
+/data/3dgs_outputs/orange4f/3dgs_finetuning/nht_fused48_4000000_factor2_smoke/
+/data/3dgs_outputs/orange4f/3dgs_finetuning/nht_fused48_4000000_factor2_train/
 ```
+
+The earlier 1M/full-resolution smoke run remains at
+`/data/3dgs_outputs/orange4f/3dgs_finetuning/nht_fused48_1000000_smoke/`.
+Its final checkpoint is `ckpts/ckpt_699_rank0.pt`; rendered GT/prediction pairs
+are in `renders/`, JSON metrics in `stats/`, and console output in `training.log`.
+The new full run has the same directory structure and final checkpoint
+`ckpts/ckpt_29999_rank0.pt`.
 
 No existing run is overwritten. Use `RESULT_DIR=/new/path` for another attempt.
 The upstream `--ckpt` option means evaluation, not optimizer-state resume.
-Use `GPU=0`, `PORT=8080`, or `CAP_MAX=500000` as explicit environment overrides.
-Reducing the cap changes the experiment; use the same value for smoke/train.
+Use `GPU=0`, `PORT=8080`, `CAP_MAX=4000000`, or `DATA_FACTOR=2` as explicit
+environment overrides. `DATA_CACHE=/path/to/cache` overrides the generated
+dataset view. Changing the cap or resolution changes the experiment; use the
+same values for a matched smoke/train pair. Reducing resolution alone does not
+make uncapped MCMC growth fit in a finite GPU.
 
 ## Reopen the trained model
 
@@ -101,7 +123,7 @@ conda activate nht
 cd ~/neural-harmonic-textures
 source scripts/local_cuda128_env.sh
 bash scripts/view.sh --gpu 0 --port 8080 \
-  --ckpt /data/3dgs_outputs/orange4f/3dgs_finetuning/nht_fused48_1000000_train/ckpts/ckpt_29999_rank0.pt
+  --ckpt /data/3dgs_outputs/orange4f/3dgs_finetuning/nht_fused48_4000000_factor2_train/ckpts/ckpt_29999_rank0.pt
 ```
 
 The checkpoint contains the neural appearance model. Use the NHT viewer;

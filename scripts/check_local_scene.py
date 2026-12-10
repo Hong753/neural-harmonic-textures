@@ -163,7 +163,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path("/data/colmap_scenes/orange4f"))
     parser.add_argument("--test-every", type=int, default=8)
-    parser.add_argument("--cap-max", type=int, default=1_000_000)
+    parser.add_argument("--cap-max", type=int, default=4_000_000)
     args = parser.parse_args()
     try:
         validate_scene(args.source.expanduser().resolve(), args.test_every, args.cap_max)
