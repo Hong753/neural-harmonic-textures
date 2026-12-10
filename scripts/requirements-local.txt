@@ -1,0 +1,22 @@
+# Default RGB trainer only; optional NCore, PPISP and AOV packages are excluded.
+torch==2.9.1
+torchvision==0.24.1
+numpy>=2,<3
+rich
+jaxtyping
+nvtx
+pycolmap>=3.10
+viser
+imageio[ffmpeg]
+scipy
+scikit-learn
+tqdm
+torchmetrics==1.8.2
+opencv-python-headless
+tyro>=0.8.8,!=1.0.9,!=1.0.10
+Pillow
+piexif
+tensorboard
+pyyaml
+matplotlib
+nerfview @ git+https://github.com/nerfstudio-project/nerfview@4538024fe0d15fd1a0e4d760f3695fc44ca72787
