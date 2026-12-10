@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --resume-extensions ) ]]; then
-    echo 'Usage: bash scripts/setup_a100.sh [--resume-extensions]' >&2
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --resume-extensions && "$1" != --gsplat-only ) ]]; then
+    echo 'Usage: bash scripts/setup_a100.sh [--resume-extensions|--gsplat-only]' >&2
     exit 2
 fi
 if [[ -z "${CONDA_PREFIX:-}" || "${CONDA_DEFAULT_ENV:-base}" == base ]]; then

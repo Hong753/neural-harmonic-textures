@@ -1,0 +1,220 @@
+diff --git a/gsplat/cuda/csrc/IntersectTile.cu b/gsplat/cuda/csrc/IntersectTile.cu
+index 415d029..bcaed31 100644
+--- a/gsplat/cuda/csrc/IntersectTile.cu
++++ b/gsplat/cuda/csrc/IntersectTile.cu
+@@ -522,7 +522,7 @@ void launch_intersect_tile_kernel(
+     );
+
+     constexpr unsigned int threads = 256;
+-    unsigned int blocks            = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++    unsigned int blocks            = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+
+     if(n_elements == 0)
+     {
+@@ -623,7 +623,7 @@ void launch_intersect_tile_kernels(
+
+         int64_t offset, count;
+         std::tie(offset, count) = chunk(n_elements, device_id);
+-        unsigned int blocks     = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(count, threads));
++        unsigned int blocks     = static_cast<unsigned int>(ceil_div_count(count, threads));
+         if(blocks > 0)
+         {
+             AT_DISPATCH_FLOATING_TYPES(
+@@ -734,7 +734,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> intersect_tile_kernels_privateuse
+     const int device_count         = static_cast<int>(c10::cuda::device_count());
+     TORCH_CHECK(device_count > 0, "PrivateUse1 intersect_tile requires at least one CUDA device");
+     const int64_t total_tile_keys = static_cast<int64_t>(I) * n_tiles;
+-    const unsigned int blocks     = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++    const unsigned int blocks     = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+
+     std::vector<int32_t *> device_counts(device_count, nullptr);
+     std::vector<int64_t *> device_cumsum(device_count, nullptr);
+@@ -999,7 +999,7 @@ void launch_intersect_offset_kernel(
+ {
+     int64_t n_elements             = isect_ids.size(0); // total number of intersections
+     constexpr unsigned int threads = 256;
+-    unsigned int blocks            = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++    unsigned int blocks            = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+
+     if(n_elements == 0)
+     {
+@@ -1054,7 +1054,7 @@ void launch_intersect_offset_kernels(
+
+         int64_t offset, count;
+         std::tie(offset, count) = chunk(n_elements, device_id);
+-        unsigned int blocks     = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(count, threads));
++        unsigned int blocks     = static_cast<unsigned int>(ceil_div_count(count, threads));
+         if(blocks > 0)
+         {
+             intersect_offset_kernel<<<blocks, threads, 0, stream>>>(
+diff --git a/gsplat/cuda/csrc/MathUtils.h b/gsplat/cuda/csrc/MathUtils.h
+index d2ee178..c96a0a8 100644
+--- a/gsplat/cuda/csrc/MathUtils.h
++++ b/gsplat/cuda/csrc/MathUtils.h
+@@ -10,6 +10,13 @@
+
+ namespace gsplat
+ {
++// For nonnegative element counts and positive divisors. Taking the remainder
++// avoids overflowing when a 64-bit launch count is near INT64_MAX.
++constexpr int64_t ceil_div_count(int64_t count, int64_t divisor)
++{
++    return count / divisor + (count % divisor != 0);
++}
++
+ /** Bits needed to index `count` items as 0..count-1 (0 when count <= 1).
+  *
+  * This is the field width used to pack the image id and tile id into the high
+diff --git a/gsplat/cuda/csrc/ProjectionEWA3DGSFused.cu b/gsplat/cuda/csrc/ProjectionEWA3DGSFused.cu
+index 942041d..b0ac276 100644
+--- a/gsplat/cuda/csrc/ProjectionEWA3DGSFused.cu
++++ b/gsplat/cuda/csrc/ProjectionEWA3DGSFused.cu
+@@ -27,6 +27,7 @@
+ #    include <cooperative_groups.h>
+
+ #    include "Common.h"
++#    include "MathUtils.h"
+ #    include "Projection.h"
+ #    include "Utils.cuh"
+
+@@ -248,7 +249,7 @@ void launch_projection_ewa_3dgs_fused_fwd_kernel(
+
+     int64_t n_elements             = B * C * N;
+     constexpr unsigned int threads = 256;
+-    unsigned int blocks            = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++    unsigned int blocks            = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+
+     if(n_elements == 0)
+     {
+@@ -331,7 +332,7 @@ void launch_projection_ewa_3dgs_fused_fwd_kernels(
+         int64_t gaussian_offset, gaussian_count;
+         std::tie(gaussian_offset, gaussian_count) = chunk(N, device_id);
+         int64_t n_elements                        = static_cast<int64_t>(B) * C * gaussian_count;
+-        unsigned int blocks = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++        unsigned int blocks = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+         if(blocks > 0)
+         {
+             AT_DISPATCH_FLOATING_TYPES(
+@@ -674,7 +675,7 @@ void launch_projection_ewa_3dgs_fused_bwd_kernel(
+
+     int64_t n_elements             = B * C * N;
+     constexpr unsigned int threads = 256;
+-    unsigned int blocks            = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++    unsigned int blocks            = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+
+     if(n_elements == 0)
+     {
+@@ -772,7 +773,7 @@ void launch_projection_ewa_3dgs_fused_bwd_kernels(
+         int64_t gaussian_offset, gaussian_count;
+         std::tie(gaussian_offset, gaussian_count) = chunk(N, device_id);
+         int64_t n_elements                        = static_cast<int64_t>(B) * C * gaussian_count;
+-        unsigned int blocks = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++        unsigned int blocks = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+         if(blocks > 0)
+         {
+             AT_DISPATCH_FLOATING_TYPES(
+diff --git a/gsplat/cuda/csrc/QuatScaleToCovarCUDA.cu b/gsplat/cuda/csrc/QuatScaleToCovarCUDA.cu
+index 3652935..c44c3e0 100644
+--- a/gsplat/cuda/csrc/QuatScaleToCovarCUDA.cu
++++ b/gsplat/cuda/csrc/QuatScaleToCovarCUDA.cu
+@@ -26,6 +26,7 @@
+ #    include <cooperative_groups.h>
+
+ #    include "Common.h"
++#    include "MathUtils.h"
+ #    include "QuatScaleToCovar.h"
+ #    include "Utils.cuh"
+
+@@ -133,7 +134,7 @@ void launch_quat_scale_to_covar_preci_fwd_kernel(
+
+     int64_t n_elements             = N;
+     constexpr unsigned int threads = 256;
+-    unsigned int blocks            = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++    unsigned int blocks            = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+
+     if(n_elements == 0)
+     {
+@@ -181,7 +182,7 @@ void launch_quat_scale_to_covar_preci_fwd_kernels(
+
+         int64_t offset, count;
+         std::tie(offset, count) = chunk(n_elements, device_id);
+-        unsigned int blocks     = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(count, threads));
++        unsigned int blocks     = static_cast<unsigned int>(ceil_div_count(count, threads));
+         if(blocks > 0)
+         {
+             AT_DISPATCH_FLOATING_TYPES(
+@@ -325,7 +326,7 @@ void launch_quat_scale_to_covar_preci_bwd_kernel(
+
+     int64_t n_elements             = N;
+     constexpr unsigned int threads = 256;
+-    unsigned int blocks            = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++    unsigned int blocks            = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+
+     if(n_elements == 0)
+     {
+@@ -387,7 +388,7 @@ void launch_quat_scale_to_covar_preci_bwd_kernels(
+
+         int64_t offset, count;
+         std::tie(offset, count) = chunk(n_elements, device_id);
+-        unsigned int blocks     = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(count, threads));
++        unsigned int blocks     = static_cast<unsigned int>(ceil_div_count(count, threads));
+         if(blocks > 0)
+         {
+             AT_DISPATCH_FLOATING_TYPES(
+diff --git a/gsplat/cuda/csrc/SphericalHarmonicsCUDA.cu b/gsplat/cuda/csrc/SphericalHarmonicsCUDA.cu
+index 07ec51c..498067e 100644
+--- a/gsplat/cuda/csrc/SphericalHarmonicsCUDA.cu
++++ b/gsplat/cuda/csrc/SphericalHarmonicsCUDA.cu
+@@ -26,6 +26,7 @@
+ #include <variant>
+
+ #include "Common.h"
++#include "MathUtils.h"
+ #include "Dispatch.h"
+ #include "SphericalHarmonics.h"
+ #include "Utils.cuh"
+@@ -566,7 +567,7 @@ void launch_spherical_harmonics_fwd_kernel(
+     {
+         int64_t n_elements             = B * N;
+         constexpr unsigned int threads = 256;
+-        unsigned int blocks            = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++        unsigned int blocks            = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+
+         auto *masks_ptr = masks.has_value() ? masks.value().const_data_ptr<bool>() : nullptr;
+
+@@ -608,7 +609,7 @@ void launch_spherical_harmonics_fwd_kernel(
+     {
+         int64_t n_elements             = static_cast<int64_t>(B) * N * D;
+         constexpr unsigned int threads = 256;
+-        unsigned int blocks            = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++        unsigned int blocks            = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+
+         // Dispatch on the coeff dtype (fp16/fp32); dirs/colors read as opmath_t (float).
+         AT_DISPATCH_V2(
+@@ -669,7 +670,7 @@ void launch_spherical_harmonics_fwd_kernels(
+         int64_t gaussian_offset, gaussian_count;
+         std::tie(gaussian_offset, gaussian_count) = chunk(N, device_id);
+         int64_t n_elements                        = static_cast<int64_t>(B) * gaussian_count * D;
+-        unsigned int blocks = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++        unsigned int blocks = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+         if(blocks > 0)
+         {
+             AT_DISPATCH_V2(
+@@ -783,7 +784,7 @@ void launch_spherical_harmonics_bwd_kernel(
+     // parallelize over B * N * D
+     int64_t n_elements             = static_cast<int64_t>(B) * N * D;
+     constexpr unsigned int threads = 256;
+-    unsigned int blocks            = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++    unsigned int blocks            = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+
+     if(n_elements == 0)
+     {
+@@ -1351,7 +1352,7 @@ void launch_spherical_harmonics_bwd_kernels(
+         int64_t gaussian_offset, gaussian_count;
+         std::tie(gaussian_offset, gaussian_count) = chunk(N, device_id);
+         int64_t n_elements                        = static_cast<int64_t>(B) * gaussian_count * D;
+-        unsigned int blocks = static_cast<unsigned int>(::cuda::ceil_div<int64_t>(n_elements, threads));
++        unsigned int blocks = static_cast<unsigned int>(ceil_div_count(n_elements, threads));
+         if(blocks > 0)
+         {
+             AT_DISPATCH_V2(

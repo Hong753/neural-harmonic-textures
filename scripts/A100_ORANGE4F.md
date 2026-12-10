@@ -39,6 +39,10 @@ cd ~/neural-harmonic-textures &&
 NHT_CUDA_VERSION=12.6 bash scripts/setup_a100.sh --resume-extensions
 ```
 
+If tinycudann installed successfully and the build stopped at gsplat, use
+`--gsplat-only` to rebuild the renderer and run the forward, backward and
+inference check. This picks up the fork's CUDA 12.6 patches.
+
 Setup tests the active host compilers with `nvcc` and tries installed GCC/G++
 pairs if that test fails. This lets a CUDA 12.6 build use the system compilers
 when Conda has activated GCC 14. Look for `Host compilers` to see the selected
