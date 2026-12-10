@@ -21,13 +21,12 @@ if Path(sys.prefix).resolve() != Path(os.environ["CONDA_PREFIX"]).resolve() or s
 PY
 
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
-if ! source scripts/local_cuda128_env.sh 2>/dev/null; then
-    echo "Installing the CUDA 12.8.1 toolkit into $CONDA_PREFIX"
+export NHT_CUDA_VERSION="${NHT_CUDA_VERSION:-auto}"
+if [[ "$NHT_CUDA_VERSION" == auto ]] && ! (source scripts/local_cuda128_env.sh) 2>/dev/null; then
+    echo "No supported compiler found. Installing the CUDA 12.8.1 toolkit into $CONDA_PREFIX"
     "${CONDA_EXE:-conda}" install -y --prefix "$CONDA_PREFIX" -c nvidia/label/cuda-12.8.1 cuda=12.8.1
-    export CUDA_HOME="$CONDA_PREFIX"
-    source scripts/local_cuda128_env.sh
+    export CUDA_HOME="$CONDA_PREFIX" NHT_CUDA_VERSION=12.8
 fi
-
 bash scripts/setup_local_cuda128.sh "$@"
 python scripts/check_nht_cuda.py --output "$CONDA_PREFIX/nht_cuda_check.json"
 echo "CUDA forward, backward and inference check completed. Report: $CONDA_PREFIX/nht_cuda_check.json"

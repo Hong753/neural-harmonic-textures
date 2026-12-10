@@ -26,7 +26,7 @@ export CC="${CC:-gcc}"
 export CXX="${CXX:-g++}"
 command -v "$CC" >/dev/null
 command -v "$CXX" >/dev/null
-echo "Using existing toolkit: $CUDA_HOME"
+echo "Using existing CUDA $NHT_CUDA_VERSION toolkit: $CUDA_HOME"
 echo "Host compilers: $CC ($("$CC" -dumpversion)), $CXX ($("$CXX" -dumpversion))"
 if [[ -n "${CUDA_INC_PATH:-}" ]]; then
     echo "CUDA extension headers: $CUDA_INC_PATH"
@@ -44,14 +44,24 @@ bash scripts/apply_local_patches.sh
 
 if [[ "$mode" == full ]]; then
     python -m pip install 'setuptools==78.1.1' wheel ninja
-    python -m pip install torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cu128
+    cuda_tag="cu${NHT_CUDA_VERSION/./}"
+    # A plain ==2.9.1 pin also matches a previously installed cu128 wheel.
+    python -m pip install "torch==2.9.1+$cuda_tag" "torchvision==0.24.1+$cuda_tag" \
+        --index-url "https://download.pytorch.org/whl/$cuda_tag"
 fi
 python - <<'PY'
+import os
 import torch
+
+expected = os.environ["NHT_CUDA_VERSION"]
+if torch.version.cuda != expected:
+    raise SystemExit(
+        f"The selected toolkit is CUDA {expected}, but torch {torch.__version__} uses "
+        f"CUDA {torch.version.cuda}. Run the full setup without an extension-only flag "
+        "to install matching PyTorch and torchvision wheels."
+    )
 if not torch.cuda.is_available():
     raise SystemExit("PyTorch cannot access CUDA. Check nvidia-smi and the driver before compiling extensions.")
-if torch.version.cuda != "12.8":
-    raise SystemExit(f"Expected PyTorch CUDA 12.8, got {torch.version.cuda}")
 for i in range(torch.cuda.device_count()):
     p = torch.cuda.get_device_properties(i)
     print(f"GPU {i}: {p.name}, {p.total_memory / 2**30:.1f} GiB, SM {p.major}.{p.minor}")
@@ -63,12 +73,14 @@ echo "Building for CUDA architectures: $TORCH_CUDA_ARCH_LIST; parallel jobs: $MA
 if [[ "$mode" == full ]]; then
     python -m pip install -r scripts/requirements-local.txt
 fi
+# These wheels don't encode the PyTorch/CUDA build in their package version.
+extension_args=(--no-build-isolation --no-cache-dir --force-reinstall --no-deps)
 if [[ "$mode" != --gsplat-only ]]; then
-    python -m pip install --no-build-isolation \
+    python -m pip install "${extension_args[@]}" \
         'git+https://github.com/rahul-goel/fused-ssim@a7c48d6dd7ac6dc39a7958c7c4452e0b10418f38'
     tcnn_log="$(mktemp -t nht-tinycudann.XXXXXXXX.log)"
     echo "tinycudann build log: $tcnn_log"
-    if python -m pip --log "$tcnn_log" install --no-build-isolation \
+    if python -m pip --log "$tcnn_log" install "${extension_args[@]}" \
         'git+https://github.com/NVlabs/tiny-cuda-nn@3daa6e5b8b8e0fa17971a1a20acfbb3754494b38#subdirectory=bindings/torch'; then
         rm -f "$tcnn_log"
     else
@@ -101,7 +113,7 @@ fi
 # Check viewer imports before the expensive renderer build; nerfview imports
 # splines even when the trainer's interactive viewer is disabled.
 python -c 'import nerfview; import splines'
-python -m pip install --no-build-isolation --no-deps -e ./gsplat
+python -m pip install "${extension_args[@]}" -e ./gsplat
 python -m pip check
 python gsplat/examples/simple_trainer_nht.py default --help >/dev/null
 python - <<'PY'

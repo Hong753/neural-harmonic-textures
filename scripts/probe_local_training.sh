@@ -3,7 +3,6 @@
 set -euo pipefail
 NHT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$NHT_ROOT"
-source scripts/local_cuda128_env.sh
 variant="${1:-}"
 case "$variant" in
     baseline|no-opacity-reg) ;;

@@ -18,21 +18,25 @@ git fetch origin
 git switch experiment/orange4f-local && git pull --ff-only
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate nht-a100 || { conda create -y -n nht-a100 python=3.11 pip && conda activate nht-a100; }
-bash scripts/setup_a100.sh
+NHT_CUDA_VERSION=12.6 bash scripts/setup_a100.sh
 ```
 
-Setup uses PyTorch 2.9.1+cu128, builds gsplat and tiny-cuda-nn for the visible
-GPU, and checks the fused forward, backward and inference kernels on a small
-synthetic scene. It uses an available CUDA 12.8 compiler or installs the 12.8.1
-toolkit in the active environment. The driver must support that toolkit.
+With the server's CUDA 12.6 toolkit, setup installs PyTorch 2.9.1+cu126 and
+torchvision 0.24.1+cu126, then builds fused-ssim, tiny-cuda-nn and gsplat for
+the visible A100. Run setup once for all three GPUs. Use the full command above
+when switching an existing `nht-a100` environment from cu128 to cu126. For a
+server with a CUDA 12.8 toolkit, set `NHT_CUDA_VERSION=12.8`.
 
-If setup reached the tinycudann build and failed, pull the latest changes
-and resume in the same environment:
+Setup finishes by running fused forward, backward and inference on a small
+synthetic scene and writes `$CONDA_PREFIX/nht_cuda_check.json` on success.
+Training uses the installed extensions. If the cu126 setup stopped during an
+extension build after installing its Python dependencies, resume it with
 
 ```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
 cd ~/neural-harmonic-textures &&
-git pull --ff-only &&
-conda run --no-capture-output -n nht-a100 bash scripts/setup_a100.sh --resume-extensions
+NHT_CUDA_VERSION=12.6 bash scripts/setup_a100.sh --resume-extensions
 ```
 
 The installer uses the target include directory for Conda's split CUDA
@@ -45,15 +49,24 @@ at the path printed in the terminal.
 Run each command in a separate terminal on the same server.
 
 ```bash
-cd ~/neural-harmonic-textures && conda run --no-capture-output -n nht-a100 bash scripts/train_a100_orange4f.sh fixed
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+bash scripts/train_a100_orange4f.sh fixed
 ```
 
 ```bash
-cd ~/neural-harmonic-textures && conda run --no-capture-output -n nht-a100 bash scripts/train_a100_orange4f.sh discrete
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+bash scripts/train_a100_orange4f.sh discrete
 ```
 
 ```bash
-cd ~/neural-harmonic-textures && conda run --no-capture-output -n nht-a100 bash scripts/train_a100_orange4f.sh continuous
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+bash scripts/train_a100_orange4f.sh continuous
 ```
 
 | GPU | Center and population updates |
