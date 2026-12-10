@@ -46,34 +46,40 @@ at the path printed in the terminal.
 
 ## Train
 
-Run each command in a separate terminal on the same server.
+Run each command in a separate terminal on the same server. Replace the final
+argument with the GPU ID you want. These examples use GPUs 4, 5 and 6.
 
 ```bash
 source /opt/anaconda3/etc/profile.d/conda.sh &&
 conda activate nht-a100 &&
 cd ~/neural-harmonic-textures &&
-bash scripts/train_a100_orange4f.sh fixed
+bash scripts/train_a100_orange4f.sh fixed 4
 ```
 
 ```bash
 source /opt/anaconda3/etc/profile.d/conda.sh &&
 conda activate nht-a100 &&
 cd ~/neural-harmonic-textures &&
-bash scripts/train_a100_orange4f.sh discrete
+bash scripts/train_a100_orange4f.sh discrete 5
 ```
 
 ```bash
 source /opt/anaconda3/etc/profile.d/conda.sh &&
 conda activate nht-a100 &&
 cd ~/neural-harmonic-textures &&
-bash scripts/train_a100_orange4f.sh continuous
+bash scripts/train_a100_orange4f.sh continuous 6
 ```
 
-| GPU | Center and population updates |
+You can also set `GPU=4` before the command. The positional argument takes
+precedence. With neither override, the arms select GPUs 0, 1 and 2 by default.
+If `CUDA_VISIBLE_DEVICES` is set, use an ID from that list. The defaults then
+use the first, second and third entries, or the sole entry for any arm.
+
+| Experiment | Center and population updates |
 | --- | --- |
-| 0 · fixed | Keep one Gaussian at each original LiDAR position for all updates. |
-| 1 · discrete | Prune, then clone appearance and shape onto vacant measured LiDAR rows near selected parents. Each row supports at most one active Gaussian. Surviving centers stay fixed. |
-| 2 · continuous | Begin with fixed centers. After warmup, optimize XYZ and allow clones at continuous positions around selected parents. Use the same refinement clock and pruning criterion as GPU 1. |
+| fixed | Keep one Gaussian at each original LiDAR position for all updates. |
+| discrete | Prune, then clone appearance and shape onto vacant measured LiDAR rows near selected parents. Each row supports at most one active Gaussian. Surviving centers stay fixed. |
+| continuous | Begin with fixed centers. After warmup, optimize XYZ and allow clones at continuous positions around selected parents. Use the same refinement clock and pruning criterion as the discrete arm. |
 
 All three use the full 2048×1536 RGB images and the existing filename-sorted
 split (3,096 train / 443 held out). The 120,000 one-view updates give about
@@ -84,7 +90,7 @@ rotation and opacity learning rates are 0.005, 0.001 and 0.05. Opacity
 regularization is zero, following the Orange4F ablation, and the initial
 scale regularizer is 0.005. The last 12,000 updates train appearance only.
 
-On GPU 2, XYZ stays fixed through 7,000 updates. Updates 7,001 through
+In the continuous arm, XYZ stays fixed through 7,000 updates. Updates 7,001 through
 9,000 ramp the position learning rate to `3.2e-6 × scene_scale` (1/50 of
 the NHT base rate). It then decays exponentially until the global color-only
 phase. On both adaptive runs the 9,000-update event only prunes. Later
@@ -92,8 +98,8 @@ opportunities to prune and clone occur every 2,000 updates through 79,000.
 Pruning removes rows at opacity ≤0.005, retaining one survivor if all rows
 qualify. Cloning ranks sampled surviving parents using Adam's running mean
 of squared opacity gradients and budgets up to 1% of surviving points per event.
-GPU 1 searches nearby vacancies freed at earlier events, accepting a child
-within three times the parent's largest Gaussian scale. GPU 2 places a
+The discrete arm searches nearby vacancies freed at earlier events, accepting a child
+within three times the parent's largest Gaussian scale. The continuous arm places a
 child half a scale along the parent's longest principal axis, then trains
 its position. These two policies use fewer clones if eligible parents or
 vacancies are scarce. They replace upstream MCMC relocation and position noise.
@@ -104,7 +110,7 @@ The default root is
 `/data/3dgs_outputs/orange4f/3dgs_finetuning/a100_nht_native120k`, with
 subdirectories `fixed/`, `discrete/` and `continuous/`. To place all runs
 on another volume, set the same `OUTPUT_ROOT` in each terminal. Logs include
-actual population changes. On GPU 1, `lidar_row_indices.npy` maps the final
+actual population changes. In the discrete arm, `lidar_row_indices.npy` maps the final
 checkpoint rows back to zero-based LiDAR rows sorted by COLMAP point ID.
 
 Each run renders the same 16 training and held-out views at 1k, 3k, 7k,

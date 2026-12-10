@@ -3,12 +3,30 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 arm="${1:-}"
+usage='Usage: bash scripts/train_a100_orange4f.sh fixed|discrete|continuous [GPU_ID]'
+if (( $# > 2 )); then echo "$usage" >&2; exit 2; fi
 case "$arm" in
-    fixed)      export GPU=0 POSITION_POLICY=fixed ;;
-    discrete)   export GPU=1 POSITION_POLICY=fixed-split ;;
-    continuous) export GPU=2 POSITION_POLICY=warmup-split ;;
-    *) echo 'Usage: bash scripts/train_a100_orange4f.sh fixed|discrete|continuous' >&2; exit 2 ;;
+    fixed)      slot=0; export POSITION_POLICY=fixed ;;
+    discrete)   slot=1; export POSITION_POLICY=fixed-split ;;
+    continuous) slot=2; export POSITION_POLICY=warmup-split ;;
+    *) echo "$usage" >&2; exit 2 ;;
 esac
+
+visible=(0 1 2)
+if [[ -v CUDA_VISIBLE_DEVICES ]]; then
+    IFS=, read -r -a visible <<< "$CUDA_VISIBLE_DEVICES"
+fi
+if (( ${#visible[@]} == 1 )); then slot=0; fi
+gpu="${2-${GPU:-${visible[slot]:-}}}"
+if [[ ! "$gpu" =~ ^([0-9]+|(GPU|MIG)-[[:alnum:]/-]+)$ ]]; then
+    echo "Choose one visible GPU ID for $arm. $usage" >&2
+    exit 2
+fi
+if [[ -v CUDA_VISIBLE_DEVICES && ",$CUDA_VISIBLE_DEVICES," != *",$gpu,"* ]]; then
+    echo "GPU $gpu is outside CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES. Choose an ID from that list." >&2
+    exit 2
+fi
+export GPU="$gpu"
 
 export SOURCE="${SOURCE:-/data/colmap_scenes/orange4f}"
 out="${OUTPUT_ROOT:-/data/3dgs_outputs/orange4f/3dgs_finetuning/a100_nht_native120k}"
