@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SOURCE = Path("/data/colmap_scenes/orange4f")
 DEFAULT_OUTPUT_ROOT = Path("/data/3dgs_outputs/orange4f/3dgs_finetuning")
+
+
+def profile_rates(cfg, profile):
+    if profile == "large50":
+        cfg.means_lr /= 50
+    elif profile == "large100":
+        cfg.means_lr /= 100
+        cfg.scales_lr = 0.001
 
 
 def make_probe_config(defaults, variant, result, stop_step):
@@ -108,6 +117,12 @@ def main():
     ap.add_argument("--data-cache", type=Path)
     ap.add_argument("--data-factor", type=int, default=2)
     ap.add_argument("--cap-max", type=int, default=4_000_000)
+    ap.add_argument("--init-cap", type=int, help="Maximum initial points; default is cap-max")
+    ap.add_argument("--lidar-ply", type=Path,
+                    help="Raw point PLY aligned to the original COLMAP world frame")
+    ap.add_argument("--position-policy", choices=("free", "fixed", "warmup"), default="free")
+    ap.add_argument("--scene-profile", choices=("nht", "large50", "large100"),
+                    help="Position/scale learning rates; default large50 for warmup, nht otherwise")
     ap.add_argument("--result-dir", type=Path)
     ap.add_argument("--stop-step", type=int, default=3000)
     ap.add_argument("--eval-views", type=int, default=16)
@@ -120,17 +135,34 @@ def main():
         ap.error("train-views must be nonnegative")
     if args.data_factor < 1 or args.cap_max < 4:
         ap.error("data-factor must be positive and cap-max at least 4")
+    init_cap = args.cap_max if args.init_cap is None else args.init_cap
+    if not 4 <= init_cap <= args.cap_max:
+        ap.error("init-cap must be between 4 and cap-max")
+    profile = args.scene_profile or ("large50" if args.position_policy == "warmup" else "nht")
+    lidar = args.lidar_ply.expanduser().resolve() if args.lidar_ply is not None else None
+    if lidar is not None and not lidar.is_file():
+        ap.error(f"Aligned LiDAR PLY does not exist: {lidar}")
     if not 0 < args.stop_step <= 30_000:
         ap.error("stop-step must be between 1 and 30000 inclusive")
     source = args.source.expanduser().resolve()
     cache = (args.data_cache or Path("/data/nht_cache") / source.name /
              f"factor{args.data_factor}").expanduser().resolve()
     subset_suffix = f"_views{args.train_views}" if args.train_views else ""
+    if init_cap != args.cap_max:
+        subset_suffix += f"_init{init_cap}"
+    if lidar is not None:
+        subset_suffix += "_lidar"
+    if args.position_policy != "free":
+        subset_suffix += f"_{args.position_policy}"
+    if profile != "nht":
+        subset_suffix += f"_{profile}"
     result = (args.result_dir or DEFAULT_OUTPUT_ROOT /
               f"nht_fused48_{args.cap_max}_factor{args.data_factor}_probe_"
               f"{args.variant}_{args.stop_step}{subset_suffix}").expanduser().resolve()
     if result.exists():
         raise FileExistsError(f"Output exists; choose a fresh --result-dir: {result}")
+    # Apply the pinned, Python-only experiment hooks before importing Runner.
+    subprocess.run(["bash", str(ROOT / "scripts/apply_local_patches.sh")], check=True)
     # Recover/create derived inputs from the explicit raw scene before any
     # GPU setup or creation of the run output directory.
     dataset = prepare_dataset(source, cache, args.data_factor)
@@ -141,6 +173,7 @@ def main():
     sys.path.insert(0, str(ROOT / "gsplat" / "examples"))
     from simple_trainer_nht import Config, Runner
     from gsplat.strategy import MCMCStrategy
+    from nht_position_policy import PositionPolicy
 
     defaults = Config(
         data_dir=str(dataset), data_factor=args.data_factor,
@@ -149,6 +182,7 @@ def main():
         deferred_opt_feature_dim=48, color_refine_steps=3000,
         num_workers=2, load_exposure=False, disable_video=True,
     )
+    profile_rates(defaults, profile)
     values = make_probe_config(asdict(defaults), args.variant, result, args.stop_step)
     values["strategy"] = MCMCStrategy(**values["strategy"])
     cfg = Config(**values)
@@ -160,7 +194,28 @@ def main():
         pass
 
     class ProbeRunner(Runner):
+        def create_initial_splats(self, parser, feature_module, **kwargs):
+            cloud = parser
+            self.lidar_provenance = None
+            if lidar is not None:
+                from nht_lidar_init import load_lidar_initialization
+                cloud, self.lidar_provenance = load_lidar_initialization(
+                    lidar, parser.transform, init_cap, seed=42)
+                print(f"LiDAR initialization: {len(cloud.points):,} sampled vertices from {lidar}",
+                      flush=True)
+            kwargs["cap_max"] = init_cap
+            splats, optimizers = super().create_initial_splats(cloud, feature_module, **kwargs)
+            if lidar is not None and not torch.isfinite(splats["scales"]).all():
+                raise ValueError("LiDAR KNN produced non-finite log-scales; check for coincident vertices")
+            return splats, optimizers
+
         def eval(self, step, stage="val"):
+            if args.position_policy == "fixed" or (args.position_policy == "warmup" and step < 7000):
+                checked = self.splats["means"].detach().index_select(0, anchor_indices)
+                if len(self.splats["means"]) != initial_count or not torch.equal(checked, initial_anchors):
+                    raise RuntimeError("Centers or population changed during the fixed-position phase")
+                print(f"Fixed-center check passed at update {step + 1}: "
+                      f"{len(checked)} sampled XYZ unchanged, population {initial_count:,}", flush=True)
             if not full_schedule:
                 super().eval(step, stage)
                 if step + 1 == args.stop_step:
@@ -196,8 +251,13 @@ def main():
     print(f"Probe {args.variant}: {args.stop_step} updates of the original "
           f"{cfg.max_steps}-step schedule; opacity_reg={cfg.opacity_reg}", flush=True)
     print(f"Fresh initialization; outputs: {result}", flush=True)
+    print(f"Initial point cap {init_cap:,}, MCMC cap {args.cap_max:,}, "
+          f"centers={args.position_policy}, scene profile={profile}", flush=True)
     # Exclusive directory creation prevents an accidental rerun overwriting data.
     result.mkdir(parents=True, exist_ok=False)
+    # Pass the actual output path back to the shell logger when auto-naming.
+    if os.environ.get("NHT_PROBE_RESULT_FILE"):
+        Path(os.environ["NHT_PROBE_RESULT_FILE"]).write_text(str(result) + "\n")
     for filename, command in (
         ("source_commit.txt", ["git", "rev-parse", "HEAD"]),
         ("submodule_commits.txt", ["git", "submodule", "status", "--recursive"]),
@@ -206,6 +266,15 @@ def main():
         (result / filename).write_text(subprocess.check_output(command, cwd=ROOT, text=True))
     # The upstream Runner resets all RNGs to seed 42 before initializing.
     runner = ProbeRunner(0, 0, 1, cfg)
+    initial_count = len(runner.splats["means"])
+    if args.position_policy != "free":
+        runner.position_policy = PositionPolicy(args.position_policy)
+        means = runner.splats["means"].detach()
+        anchor_indices = torch.arange(0, initial_count, max(1, (initial_count + 1023)//1024),
+                                      device=means.device)
+        initial_anchors = means.index_select(0, anchor_indices).clone()
+        if args.position_policy == "warmup" and args.stop_step <= 7000:
+            print("This probe ends during the fixed-position warmup.", flush=True)
     # Select only after initialization: the initial 4M cloud, normalization,
     # shader, poses and held-out split are identical to the full-view run.
     original_trainset = runner.trainset
@@ -233,7 +302,13 @@ def main():
     runner.valset = fixed_valset
     metadata = {
         "source_scene": str(source), "dataset_view": str(dataset),
-        "initialization": "fresh_sfm", "variant": args.variant,
+        "initialization": "aligned_lidar_ply" if lidar else "colmap_points3D", "variant": args.variant,
+        "lidar": runner.lidar_provenance,
+        "initial_point_cap": init_cap, "initial_points": initial_count,
+        "mcmc_cap": args.cap_max, "position_policy": args.position_policy,
+        "scene_profile": profile, "scene_scale": float(runner.scene_scale),
+        "base_means_lr": cfg.means_lr, "means_lr_times_scene_scale": cfg.means_lr * float(runner.scene_scale),
+        "scales_lr": cfg.scales_lr,
         "stop_step": args.stop_step, "schedule_max_steps": cfg.max_steps,
         "opacity_reg": cfg.opacity_reg, "seed": 42,
         "train_views": len(runner.trainset), "evaluation_is_subset": not full_schedule,
@@ -245,6 +320,8 @@ def main():
                               for i in indices],
         "initial_health": health_report(runner.splats, cfg.strategy.min_opacity),
     }
+    if args.position_policy != "free":
+        metadata["position_schedule"] = runner.position_policy.metadata(runner)
     if full_schedule:
         seen_indices = select_training_indices(len(runner.trainset), args.eval_views)
         seen_train_views = torch.utils.data.Subset(runner.trainset, seen_indices)

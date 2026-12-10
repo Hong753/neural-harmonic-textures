@@ -280,3 +280,68 @@ the same 16 training and 16 held-out views, respectively. At 30k,
 `stats/val_step29999.json` reports all 443 held-out views. The final
 subset score comes from those same per-image results. The selected filenames
 are recorded in `probe.json`, and the GT/prediction pairs are in `renders/`.
+
+### Gaussian capacity, LiDAR centers and the Orange4F position schedule
+
+`INIT_CAP` limits sampling for initialization. `CAP_MAX` sets the upstream
+MCMC growth ceiling. To isolate growth from initialization, reuse the 4M
+starting sample in the previous 300-view probe and allow growth to 8M:
+
+```bash
+SOURCE=/data/colmap_scenes/orange4f TRAIN_VIEWS=300 DATA_FACTOR=2 \
+INIT_CAP=4000000 CAP_MAX=8000000 STOP_STEP=3000 \
+bash scripts/probe_local_training.sh no-opacity-reg
+```
+
+Compare the 16 held-out views to the 4M run's 16.664 dB at 3k. With this
+initial count, the upstream growth rule reaches 8M at trainer step 2,000
+when centers are free. Peak GPU memory at 8M depends on the projected sizes
+and the temporary allocations during growth.
+
+For an external **raw LiDAR point PLY aligned to the original COLMAP world
+frame**, set `LIDAR_PLY` to its path. The loader uses XYZ, applies the same
+normalization as the cameras and records provenance in `probe.json`.
+With `LIDAR_PLY` unset, the initializer uses the scene's COLMAP `points3D`
+as before. A cloud already imported into that model can use this route.
+For the earlier stride-3 suite, check `cloud.original` and `cloud.cached`
+in its `suite.json` to identify the source on the local machine.
+
+The two commands below assume `LIDAR_PLY` has been exported to the verified
+aligned PLY, or that the COLMAP points themselves are the intended anchors.
+Both initialize from the raw scene and use the same 4M point limit and 300
+training views. A 30k schedule reaches the release and ramp phases.
+
+```bash
+SOURCE=/data/colmap_scenes/orange4f TRAIN_VIEWS=300 DATA_FACTOR=2 \
+INIT_CAP=4000000 CAP_MAX=4000000 STOP_STEP=30000 \
+POSITION_POLICY=fixed SCENE_PROFILE=large50 bash scripts/probe_local_training.sh no-opacity-reg
+```
+
+```bash
+SOURCE=/data/colmap_scenes/orange4f TRAIN_VIEWS=300 DATA_FACTOR=2 \
+INIT_CAP=4000000 CAP_MAX=4000000 STOP_STEP=30000 \
+POSITION_POLICY=warmup SCENE_PROFILE=large50 bash scripts/probe_local_training.sh no-opacity-reg
+```
+
+* `fixed` holds every XYZ and disables MCMC relocation, growth and position
+  noise for the entire run. Scale, rotation, opacity and appearance follow the
+  NHT training schedule.
+* `warmup` holds the same variables through update 7,000. Center updates
+  7,001–9,000 ramp linearly to the configured peak. MCMC restarts its
+  refinement clock at release, with the first scheduled relocation/growth at
+  trainer step 7,600. After release, relocation can move an entire Gaussian to
+  another parent. The reduced center LR controls the Adam and noise step sizes.
+  NHT's final color phase freezes geometry from trainer step 27,000.
+* `large50` uses the earlier Orange4F position multiplier of 0.02. Peak XYZ LR
+  is `3.2e-6 × NHT scene_scale`. In warmup mode the exponential decay starts
+  at the end of the ramp. `POSITION_POLICY=free SCENE_PROFILE=large50` tests
+  this smaller position LR immediately, including with standard COLMAP
+  initialization. `large100` adapts the separate old 100k preset's two LRs
+  to this 30k schedule: XYZ multiplier 0.01, scale LR 0.001.
+
+These experiments use the original NHT fused RGB renderer and MCMC strategy.
+They use RGB supervision with LiDAR as initialization or fixed centers.
+Native 3DGS cloning, opacity resets, occlusion losses and LiDAR depth supervision
+are separate from the positional schedule. CPU tests cover the schedule and
+LiDAR coordinate conversion. Alignment of an external scan and GPU memory
+at a higher cap must be measured on the training machine.

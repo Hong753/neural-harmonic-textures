@@ -18,33 +18,30 @@ if [[ ! "$train_views" =~ ^[0-9]+$ ]]; then
     echo 'TRAIN_VIEWS must be a nonnegative integer (0 keeps all training views).' >&2
     exit 2
 fi
-subset_suffix=""
-if [[ "$train_views" != 0 ]]; then
-    subset_suffix="_views${train_views}"
-fi
-result="${RESULT_DIR:-/data/3dgs_outputs/orange4f/3dgs_finetuning/nht_fused48_${cap}_factor${factor}_probe_${variant}_${steps}${subset_suffix}}"
-if [[ -e "$result" ]]; then
-    echo "Output exists; choose a fresh RESULT_DIR: $result" >&2
-    exit 1
-fi
 export CUDA_VISIBLE_DEVICES="${GPU:-0}"
 export PYTHONUNBUFFERED=1
-log_file="$(mktemp -t nht-probe.XXXXXXXX.log)"
+log_dir="$(mktemp -d -t nht-probe.XXXXXXXX)"
+log_file="$log_dir/training.log"
+export NHT_PROBE_RESULT_FILE="$log_dir/result-path"
 extra_args=()
-if [[ -n "${DATA_CACHE:-}" ]]; then
-    extra_args+=(--data-cache "$DATA_CACHE")
-fi
+[[ -z "${RESULT_DIR:-}" ]] || extra_args+=(--result-dir "$RESULT_DIR")
+[[ -z "${DATA_CACHE:-}" ]] || extra_args+=(--data-cache "$DATA_CACHE")
+[[ -z "${INIT_CAP:-}" ]] || extra_args+=(--init-cap "$INIT_CAP")
+[[ -z "${LIDAR_PLY:-}" ]] || extra_args+=(--lidar-ply "$LIDAR_PLY")
+[[ -z "${SCENE_PROFILE:-}" ]] || extra_args+=(--scene-profile "$SCENE_PROFILE")
 set +e
 python scripts/probe_local_training.py "$variant" \
     --source "$source_scene" --data-factor "$factor" --cap-max "$cap" \
-    --result-dir "$result" "${extra_args[@]}" \
+    --position-policy "${POSITION_POLICY:-free}" "${extra_args[@]}" \
     --stop-step "$steps" --eval-views "${EVAL_VIEWS:-16}" \
     --train-views "$train_views" 2>&1 | tee "$log_file"
 status=${PIPESTATUS[0]}
 set -e
-if [[ -d "$result" ]]; then
+if [[ -s "$NHT_PROBE_RESULT_FILE" ]]; then
+    IFS= read -r result < "$NHT_PROBE_RESULT_FILE"
     cp "$log_file" "$result/training.log"
-    rm "$log_file"
+    rm "$log_file" "$NHT_PROBE_RESULT_FILE"
+    rmdir "$log_dir"
     echo "Probe outputs: $result"
 else
     echo "Probe did not create an output directory; log: $log_file" >&2

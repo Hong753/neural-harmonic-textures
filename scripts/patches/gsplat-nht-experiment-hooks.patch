@@ -1,0 +1,65 @@
+diff --git a/examples/simple_trainer_nht.py b/examples/simple_trainer_nht.py
+index 2ffb3d5..d490a42 100644
+--- a/examples/simple_trainer_nht.py
++++ b/examples/simple_trainer_nht.py
+@@ -429,6 +429,8 @@ def create_splats_with_optimizers(
+ class Runner:
+     """Engine for training and testing."""
+ 
++    create_initial_splats = staticmethod(create_splats_with_optimizers)
++
+     def __init__(
+         self, local_rank: int, world_rank, world_size: int, cfg: Config
+     ) -> None:
+@@ -540,7 +542,7 @@ class Runner:
+             features_init_max=cfg.deferred_features_init_max,
+         )
+ 
+-        self.splats, self.optimizers = create_splats_with_optimizers(
++        self.splats, self.optimizers = self.create_initial_splats(
+             self.parser,
+             self.feature_module,
+             init_type=cfg.init_type,
+@@ -1228,6 +1230,7 @@ class Runner:
+         # Training loop.
+         global_tic = time.time()
+         pbar = tqdm.tqdm(range(init_step, max_steps))
++        position_policy = getattr(self, "position_policy", None)
+         for step in pbar:
+             if not cfg.disable_viewer:
+                 while self.viewer.state == "paused":
+@@ -1276,6 +1279,9 @@ class Runner:
+             height, width = pixels.shape[1:3]
+ 
+             # --- Color refinement phase transition ---
++            position_lr = None
++            if position_policy is not None:
++                position_lr = position_policy.before_step(self, step)
+             if not in_color_refine and step >= color_refine_start:
+                 in_color_refine = True
+                 frozen_keys = {"means", "scales", "quats", "opacities"}
+@@ -1591,14 +1597,16 @@ class Runner:
+             for scheduler in schedulers:
+                 scheduler.step()
+ 
+-            self.cfg.strategy.step_post_backward(
+-                params=self.splats,
+-                optimizers=self.optimizers,
+-                state=self.strategy_state,
+-                step=step,
+-                info=info,
+-                lr=0.0 if in_color_refine else schedulers[0].get_last_lr()[0],
+-            )
++            if position_policy is None or (not in_color_refine and position_policy.allow_mcmc(step)):
++                self.cfg.strategy.step_post_backward(
++                    params=self.splats,
++                    optimizers=self.optimizers,
++                    state=self.strategy_state,
++                    step=step if position_policy is None else position_policy.mcmc_step(step),
++                    info=info,
++                    lr=(position_lr if position_lr is not None else
++                        (0.0 if in_color_refine else schedulers[0].get_last_lr()[0])),
++                )
+ 
+             # eval the full set
+             if step in [i - 1 for i in cfg.eval_steps]:

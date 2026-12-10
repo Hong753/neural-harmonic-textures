@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible build-only compatibility patches on the pinned renderer.
+# Reproducible build and Python experiment patches on the pinned gsplat tree.
 set -euo pipefail
 NHT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 for patch in "$NHT_ROOT"/scripts/patches/gsplat-*.patch; do
