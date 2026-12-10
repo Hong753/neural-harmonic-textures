@@ -53,6 +53,17 @@ def health_report(splats, threshold):
         }
 
 
+def select_training_indices(total, requested):
+    """Select across the original filename-ordered train split, without RNG."""
+    import numpy as np
+
+    if total < 1 or requested < 0:
+        raise ValueError("Training set must be nonempty and requested count nonnegative")
+    if requested == 0 or requested >= total:
+        return list(range(total))
+    return np.linspace(0, total - 1, requested, dtype=int).tolist()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("variant", choices=("baseline", "no-opacity-reg"))
@@ -60,12 +71,17 @@ def main():
     ap.add_argument("--result-dir", type=Path)
     ap.add_argument("--stop-step", type=int, default=3000)
     ap.add_argument("--eval-views", type=int, default=16)
+    ap.add_argument("--train-views", type=int, default=0,
+                    help="Evenly spaced original train views; 0 keeps all views")
     args = ap.parse_args()
     if args.eval_views < 1:
         ap.error("eval-views must be positive")
+    if args.train_views < 0:
+        ap.error("train-views must be nonnegative")
     reference = args.reference_run.resolve()
+    subset_suffix = f"_views{args.train_views}" if args.train_views else ""
     result = args.result_dir or reference.with_name(
-        reference.name + f"_probe_{args.variant}_{args.stop_step}")
+        reference.name + f"_probe_{args.variant}_{args.stop_step}" + subset_suffix)
     result = result.resolve()
     if result.exists():
         raise FileExistsError(f"Output exists; choose a fresh --result-dir: {result}")
@@ -106,6 +122,26 @@ def main():
         (result / filename).write_text(subprocess.check_output(command, cwd=ROOT, text=True))
     # The upstream Runner resets all RNGs to seed 42 before initializing.
     runner = ProbeRunner(0, 0, 1, cfg)
+    # Select only after initialization: the initial 4M cloud, normalization,
+    # shader, poses and held-out split are identical to the full-view run.
+    original_trainset = runner.trainset
+    train_indices = select_training_indices(len(original_trainset), args.train_views)
+    selection_path = None
+    if args.train_views:
+        runner.trainset = torch.utils.data.Subset(original_trainset, train_indices)
+        selection_path = result / "training_subset.json"
+        selection_path.write_text(json.dumps({
+            "method": "evenly_spaced_original_train_indices",
+            "original_train_views": len(original_trainset),
+            "requested_train_views": args.train_views,
+            "selected_train_views": len(train_indices),
+            "train_dataset_indices": train_indices,
+            "parser_indices": [int(original_trainset.indices[i]) for i in train_indices],
+            "image_names": [runner.parser.image_names[int(original_trainset.indices[i])]
+                            for i in train_indices],
+        }, indent=2) + "\n")
+    print(f"Training views: {len(runner.trainset)}/{len(original_trainset)}; "
+          f"{args.stop_step / len(runner.trainset):.2f} passes in this probe", flush=True)
     original_valset = runner.valset
     indices = np.linspace(0, len(original_valset) - 1,
                           min(args.eval_views, len(original_valset)), dtype=int).tolist()
@@ -115,6 +151,9 @@ def main():
         "stop_step": args.stop_step, "schedule_max_steps": cfg.max_steps,
         "opacity_reg": cfg.opacity_reg, "seed": 42,
         "train_views": len(runner.trainset), "evaluation_is_subset": True,
+        "original_train_views": len(original_trainset),
+        "training_selection_file": str(selection_path) if selection_path else None,
+        "passes_over_training_views": args.stop_step / len(runner.trainset),
         "validation_indices": indices,
         "validation_images": [runner.parser.image_names[int(original_valset.indices[i])]
                               for i in indices],

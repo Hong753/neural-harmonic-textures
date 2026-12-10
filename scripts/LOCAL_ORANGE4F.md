@@ -212,3 +212,43 @@ Existing outputs are never overwritten. `STOP_STEP`, `EVAL_VIEWS`,
 No renderer rebuild is needed. The upstream training implementation is used
 directly; checkpoint resume is not used, and its saved files still do not
 contain optimizer states for resuming the probe as a full run.
+
+### Fewer training images, same reconstruction and held-out split
+
+The CUDA gradient probe on the RTX 4080 SUPER showed close agreement for
+geometry, opacity and MLP gradients. Feature-gradient relative L2 differed by
+4.6%, with cosine 0.99895 and maximum absolute difference 3.45e-8, consistent
+with half-precision quantization in the reference path. This is evidence
+against a major fused-path error in that synthetic test, not proof that all
+shared renderer operations or training behavior are correct.
+
+Test fewer images independently of changing opacity regularization:
+
+```bash
+TRAIN_VIEWS=300 bash scripts/probe_local_training.sh baseline
+```
+
+This selects 300 evenly spaced views from the original filename-ordered
+training split. It retains the complete COLMAP model, original normalization,
+initial 4M Gaussian cloud, opacity penalty, MCMC settings, factor-2 images,
+and original held-out split. No source images or poses are removed or
+re-estimated. Selection happens after model initialization and is recorded
+in `training_subset.json`. Even spacing spreads views through the capture;
+it does not guarantee visibility of every surface.
+
+At 3,000 updates this is 10 passes over 300 images, versus about 0.97 passes
+over all 3,096. The full 30k schedule would give 100 versus 9.69 passes, but
+each Gaussian can be supervised by several overlapping images. More passes
+per image alone do not establish that opacity collapse is solved.
+
+Compare with `bash scripts/probe_local_training.sh baseline` for the matching
+3k full-view control. Both evaluate the same 16 original held-out views.
+`no-opacity-reg` remains a separate experiment; keep `baseline` when testing
+only the number of images. Output for the default subset probe is:
+
+```text
+/data/3dgs_outputs/orange4f/3dgs_finetuning/nht_fused48_4000000_factor2_train_probe_baseline_3000_views300/
+```
+
+Inspect `probe.json`, `stats/val_step2999.json` and `renders/` for opacity
+survival and held-out quality. `TRAIN_VIEWS=0` retains the original full set.
