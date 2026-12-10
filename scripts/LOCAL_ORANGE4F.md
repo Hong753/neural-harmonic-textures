@@ -262,3 +262,21 @@ only the number of images. Output for the default subset probe is:
 
 Inspect `probe.json`, `stats/val_step2999.json` and `renders/` for opacity
 survival and held-out quality. `TRAIN_VIEWS=0` retains the original full set.
+
+### Full schedule with the opacity penalty disabled
+
+At 3k updates on 300 training images, disabling the opacity penalty raised
+PSNR from 13.000 to 16.664 dB on the same 16 held-out views. Run the full
+schedule from a fresh SfM initialization with
+
+```bash
+SOURCE=/data/colmap_scenes/orange4f TRAIN_VIEWS=300 DATA_FACTOR=2 CAP_MAX=4000000 \
+STOP_STEP=30000 bash scripts/probe_local_training.sh no-opacity-reg
+```
+
+The full schedule saves checkpoints at 3k, 7k, 15k and 30k. At each step
+`stats/train_sample_step*.json` and `stats/val_subset_step*.json` measure
+the same 16 training and 16 held-out views, respectively. At 30k,
+`stats/val_step29999.json` reports all 443 held-out views. The final
+subset score comes from those same per-image results. The selected filenames
+are recorded in `probe.json`, and the GT/prediction pairs are in `renders/`.

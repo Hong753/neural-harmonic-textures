@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Run a fresh, bounded NHT experiment from a raw COLMAP scene.
-
-The upstream training loop and MCMC implementation are unchanged. A subclass
-stops after its scheduled evaluation at --stop-step, leaving max_steps (and
-all learning-rate/refinement schedules) at 30000. No previous run is loaded.
-"""
+"""Run a fresh NHT experiment from COLMAP for up to 30,000 updates."""
 
 from __future__ import annotations
 
@@ -24,8 +19,8 @@ def make_probe_config(defaults, variant, result, stop_step):
     """Pure configuration transformation, shared by execution and CPU checks."""
     cfg = dict(defaults)
     cfg["strategy"] = dict(defaults["strategy"])
-    if not 0 < stop_step < cfg["max_steps"]:
-        raise ValueError("stop-step must be positive and below the original max_steps")
+    if not 0 < stop_step <= cfg["max_steps"]:
+        raise ValueError("stop-step must be between 1 and max_steps inclusive")
     if cfg.get("ckpt") is not None or cfg.get("post_processing") is not None:
         raise ValueError("This probe requires fresh training without post-processing")
     if cfg.get("compression") is not None:
@@ -38,6 +33,9 @@ def make_probe_config(defaults, variant, result, stop_step):
                save_ply=False, save_steps=sorted({min(600, stop_step),
                                                 min(1500, stop_step), stop_step}),
                eval_steps=[stop_step])
+    if stop_step == cfg["max_steps"]:
+        cfg["eval_steps"] = [3000, 7000, 15000, stop_step]
+        cfg["save_steps"] = list(cfg["eval_steps"])
     return cfg
 
 
@@ -122,8 +120,8 @@ def main():
         ap.error("train-views must be nonnegative")
     if args.data_factor < 1 or args.cap_max < 4:
         ap.error("data-factor must be positive and cap-max at least 4")
-    if not 0 < args.stop_step < 30_000:
-        ap.error("stop-step must be positive and below 30000")
+    if not 0 < args.stop_step <= 30_000:
+        ap.error("stop-step must be between 1 and 30000 inclusive")
     source = args.source.expanduser().resolve()
     cache = (args.data_cache or Path("/data/nht_cache") / source.name /
              f"factor{args.data_factor}").expanduser().resolve()
@@ -156,15 +154,44 @@ def main():
     cfg = Config(**values)
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable; activate the nht environment")
+    full_schedule = args.stop_step == cfg.max_steps
 
     class ProbeComplete(Exception):
         pass
 
     class ProbeRunner(Runner):
         def eval(self, step, stage="val"):
-            super().eval(step, stage)
-            if step + 1 == args.stop_step:
-                raise ProbeComplete()
+            if not full_schedule:
+                super().eval(step, stage)
+                if step + 1 == args.stop_step:
+                    raise ProbeComplete()
+                return
+
+            # Evaluator DataLoader iterator seeds otherwise advance the CPU
+            # RNG used to shuffle the training views for the next epoch.
+            with torch.random.fork_rng(devices=[]):
+                try:
+                    self.valset = seen_train_views
+                    super().eval(step, stage="train_sample")
+                    if step + 1 < cfg.max_steps:
+                        self.valset = fixed_valset
+                        super().eval(step, stage="val_subset")
+                    else:
+                        self.valset = original_valset
+                        super().eval(step, stage="val")
+                        # Upstream writes metrics in validation order. Report
+                        # the matched subset directly from the full render.
+                        path = Path(self.stats_dir) / f"val_step{step:04d}_per_image.json"
+                        per_image = json.loads(path.read_text())
+                        subset = {key: sum(items[i] for i in indices) / len(indices)
+                                  for key, items in per_image.items()}
+                        subset["num_views"] = len(indices)
+                        path.with_name(f"val_subset_step{step:04d}.json").write_text(
+                            json.dumps(subset, indent=2) + "\n")
+                        print(f"Held-out subset ({len(indices)} views), "
+                              f"PSNR {subset['psnr']:.3f} dB", flush=True)
+                finally:
+                    self.valset = fixed_valset
 
     print(f"Probe {args.variant}: {args.stop_step} updates of the original "
           f"{cfg.max_steps}-step schedule; opacity_reg={cfg.opacity_reg}", flush=True)
@@ -202,13 +229,14 @@ def main():
     original_valset = runner.valset
     indices = np.linspace(0, len(original_valset) - 1,
                           min(args.eval_views, len(original_valset)), dtype=int).tolist()
-    runner.valset = torch.utils.data.Subset(original_valset, indices)
+    fixed_valset = torch.utils.data.Subset(original_valset, indices)
+    runner.valset = fixed_valset
     metadata = {
         "source_scene": str(source), "dataset_view": str(dataset),
         "initialization": "fresh_sfm", "variant": args.variant,
         "stop_step": args.stop_step, "schedule_max_steps": cfg.max_steps,
         "opacity_reg": cfg.opacity_reg, "seed": 42,
-        "train_views": len(runner.trainset), "evaluation_is_subset": True,
+        "train_views": len(runner.trainset), "evaluation_is_subset": not full_schedule,
         "original_train_views": len(original_trainset),
         "training_selection_file": str(selection_path) if selection_path else None,
         "passes_over_training_views": args.stop_step / len(runner.trainset),
@@ -217,21 +245,33 @@ def main():
                               for i in indices],
         "initial_health": health_report(runner.splats, cfg.strategy.min_opacity),
     }
+    if full_schedule:
+        seen_indices = select_training_indices(len(runner.trainset), args.eval_views)
+        seen_train_views = torch.utils.data.Subset(runner.trainset, seen_indices)
+        metadata.update(
+            evaluation_steps=cfg.eval_steps,
+            final_validation_views=len(original_valset),
+            train_sample_images=[
+                runner.parser.image_names[int(original_trainset.indices[train_indices[i]])]
+                for i in seen_indices
+            ],
+        )
     meta_path = result / "probe.json"
     meta_path.write_text(json.dumps(metadata, indent=2) + "\n")
     print("Initial health:", json.dumps(metadata["initial_health"]), flush=True)
     try:
         runner.train()
     except ProbeComplete:
-        metadata["final_health"] = health_report(runner.splats, cfg.strategy.min_opacity)
-        meta_path.write_text(json.dumps(metadata, indent=2) + "\n")
-        print("Final health:", json.dumps(metadata["final_health"]), flush=True)
-        print(f"Probe stopped as planned at {args.stop_step} updates. "
-              f"Metrics use the same {len(indices)} validation views in both variants.", flush=True)
+        pass
     else:
-        raise RuntimeError("Probe stop was not reached; inspect evaluation settings")
+        if not full_schedule:
+            raise RuntimeError("Probe stop was not reached; inspect evaluation settings")
     finally:
         runner.writer.close()
+    metadata["final_health"] = health_report(runner.splats, cfg.strategy.min_opacity)
+    meta_path.write_text(json.dumps(metadata, indent=2) + "\n")
+    print("Final health:", json.dumps(metadata["final_health"]), flush=True)
+    print(f"Finished {args.stop_step} updates. Results: {result}", flush=True)
 
 
 if __name__ == "__main__":
