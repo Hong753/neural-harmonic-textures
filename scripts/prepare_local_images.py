@@ -33,6 +33,8 @@ def atomic_json(path: Path, value: dict) -> None:
 
 
 def ensure_link(link: Path, target: Path) -> None:
+    if not target.exists():
+        raise FileNotFoundError(f"Cannot link to missing source: {target}")
     if link.is_symlink() and link.resolve() == target.resolve():
         return
     if link.exists() or link.is_symlink():

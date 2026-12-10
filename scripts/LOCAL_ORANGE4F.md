@@ -190,9 +190,10 @@ bash scripts/probe_local_training.sh baseline
 bash scripts/probe_local_training.sh no-opacity-reg
 ```
 
-They read the existing run's full `cfg.yml`, retaining its 4M cap, image
-resolution, initialization, MCMC relocation/noise/growth policy, and original
-30k learning-rate schedule. Both stop after 3,000 updates via the trainer's
+They start directly from `SOURCE=/data/colmap_scenes/orange4f` with fresh
+SfM initialization, a 4M cap, factor-2 RGB, upstream MCMC policy, and a
+30k learning-rate schedule. They do not read a previous run's configuration
+or checkpoint. Both stop after 3,000 updates via the trainer's
 evaluation callback. Only the second changes the opacity penalty to zero.
 This tests a hypothesis; it is not a claim that the final reconstruction is
 fixed. Save/evaluation/viewer settings change equally in both variants.
@@ -201,13 +202,22 @@ Checkpoints are saved at 600/1500/3000. Final metrics use the same 16 evenly
 spaced held-out views, with their filenames recorded in `probe.json`. These
 subset metrics are not directly comparable to the original 443-view mean.
 The initial/final `probe.json` also records opacity survival and counts below
-the rasterizer's 1/255 cutoff. Output directories append
-`_probe_baseline_3000` or `_probe_no-opacity-reg_3000` to the original run path.
+the rasterizer's 1/255 cutoff. Output names begin
+`nht_fused48_4000000_factor2_probe_baseline_3000` or the corresponding
+`no-opacity-reg` variant under `/data/3dgs_outputs/orange4f/3dgs_finetuning/`.
 The progress bar retains the 30k total and stops at 10% by design. As upstream,
 the last checkpoint is saved just before update 3,000; final evaluation and
 health statistics are measured just after that update.
-Existing outputs are never overwritten. `STOP_STEP`, `EVAL_VIEWS`,
-`REFERENCE_RUN`, `RESULT_DIR`, and `GPU` are optional overrides.
+Existing outputs are never overwritten. `SOURCE`, `DATA_FACTOR`, `CAP_MAX`,
+`DATA_CACHE`, `STOP_STEP`, `EVAL_VIEWS`, `RESULT_DIR`, and `GPU` are optional overrides.
+
+The launcher validates the raw scene's `images/` and COLMAP model files
+before GPU initialization or run-directory creation. For factor 2 it builds
+or validates lossless resized inputs in `/data/nht_cache/orange4f/factor2`.
+The COLMAP link in this cache points directly to the raw scene; the image
+cache is a derived input and is independent of all previous training outputs.
+Missing cache files/links are regenerated from the raw source. A missing raw
+scene fails with its source path, rather than falling back to another run.
 
 No renderer rebuild is needed. The upstream training implementation is used
 directly; checkpoint resume is not used, and its saved files still do not
@@ -225,7 +235,7 @@ shared renderer operations or training behavior are correct.
 Test fewer images independently of changing opacity regularization:
 
 ```bash
-TRAIN_VIEWS=300 bash scripts/probe_local_training.sh baseline
+SOURCE=/data/colmap_scenes/orange4f TRAIN_VIEWS=300 bash scripts/probe_local_training.sh baseline
 ```
 
 This selects 300 evenly spaced views from the original filename-ordered
@@ -247,7 +257,7 @@ Compare with `bash scripts/probe_local_training.sh baseline` for the matching
 only the number of images. Output for the default subset probe is:
 
 ```text
-/data/3dgs_outputs/orange4f/3dgs_finetuning/nht_fused48_4000000_factor2_train_probe_baseline_3000_views300/
+/data/3dgs_outputs/orange4f/3dgs_finetuning/nht_fused48_4000000_factor2_probe_baseline_3000_views300/
 ```
 
 Inspect `probe.json`, `stats/val_step2999.json` and `renders/` for opacity

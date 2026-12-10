@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
-"""Run a bounded opacity ablation using the saved run's original schedule.
+"""Run a fresh, bounded NHT experiment from a raw COLMAP scene.
 
 The upstream training loop and MCMC implementation are unchanged. A subclass
 stops after its scheduled evaluation at --stop-step, leaving max_steps (and
-all learning-rate/refinement schedules) at the saved value, usually 30000.
+all learning-rate/refinement schedules) at 30000. No previous run is loaded.
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 import subprocess
 import sys
 from pathlib import Path
 
-from diagnose_local_run import DEFAULT_RUN, ROOT, load_config
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_SOURCE = Path("/data/colmap_scenes/orange4f")
+DEFAULT_OUTPUT_ROOT = Path("/data/3dgs_outputs/orange4f/3dgs_finetuning")
 
 
-def make_probe_config(saved, variant, result, stop_step):
+def make_probe_config(defaults, variant, result, stop_step):
     """Pure configuration transformation, shared by execution and CPU checks."""
-    cfg = dict(saved)
-    cfg["strategy"] = dict(saved["strategy"])
+    cfg = dict(defaults)
+    cfg["strategy"] = dict(defaults["strategy"])
     if not 0 < stop_step < cfg["max_steps"]:
         raise ValueError("stop-step must be positive and below the original max_steps")
     if cfg.get("ckpt") is not None or cfg.get("post_processing") is not None:
@@ -36,6 +39,42 @@ def make_probe_config(saved, variant, result, stop_step):
                                                 min(1500, stop_step), stop_step}),
                eval_steps=[stop_step])
     return cfg
+
+
+def validate_scene_paths(scene):
+    """Cheap structural check; the upstream parser validates the reconstruction."""
+    if not (scene / "images").is_dir():
+        raise FileNotFoundError(f"Scene images directory is missing: {scene / 'images'}")
+    model = scene / "sparse" / "0"
+    if not model.exists():
+        model = scene / "sparse"
+    for suffix in ("bin", "txt"):
+        if all((model / f"{name}.{suffix}").is_file()
+               for name in ("cameras", "images", "points3D")):
+            return model
+    raise FileNotFoundError(
+        f"COLMAP model missing under {scene / 'sparse'}: expected cameras, images, "
+        "and points3D files (.bin or .txt) in sparse/0 or sparse/. "
+        "Check the raw scene path and data mount."
+    )
+
+
+def prepare_dataset(source, cache, factor):
+    validate_scene_paths(source)
+    if factor == 1:
+        return source
+    if factor < 1:
+        raise ValueError("data-factor must be positive")
+    print(f"Raw input: {source}\nPreparing/validating factor-{factor} image cache: {cache}",
+          flush=True)
+    # Separate process: avoid mixing Pillow's threaded JPEG processing with
+    # loaded native training/COLMAP modules in the parent process.
+    subprocess.run([
+        sys.executable, str(ROOT / "scripts" / "prepare_local_images.py"),
+        "--source", str(source), "--output", str(cache), "--factor", str(factor),
+    ], check=True)
+    validate_scene_paths(cache)
+    return cache
 
 
 def health_report(splats, threshold):
@@ -67,7 +106,10 @@ def select_training_indices(total, requested):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("variant", choices=("baseline", "no-opacity-reg"))
-    ap.add_argument("--reference-run", type=Path, default=DEFAULT_RUN)
+    ap.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
+    ap.add_argument("--data-cache", type=Path)
+    ap.add_argument("--data-factor", type=int, default=2)
+    ap.add_argument("--cap-max", type=int, default=4_000_000)
     ap.add_argument("--result-dir", type=Path)
     ap.add_argument("--stop-step", type=int, default=3000)
     ap.add_argument("--eval-views", type=int, default=16)
@@ -78,15 +120,22 @@ def main():
         ap.error("eval-views must be positive")
     if args.train_views < 0:
         ap.error("train-views must be nonnegative")
-    reference = args.reference_run.resolve()
+    if args.data_factor < 1 or args.cap_max < 4:
+        ap.error("data-factor must be positive and cap-max at least 4")
+    if not 0 < args.stop_step < 30_000:
+        ap.error("stop-step must be positive and below 30000")
+    source = args.source.expanduser().resolve()
+    cache = (args.data_cache or Path("/data/nht_cache") / source.name /
+             f"factor{args.data_factor}").expanduser().resolve()
     subset_suffix = f"_views{args.train_views}" if args.train_views else ""
-    result = args.result_dir or reference.with_name(
-        reference.name + f"_probe_{args.variant}_{args.stop_step}" + subset_suffix)
-    result = result.resolve()
+    result = (args.result_dir or DEFAULT_OUTPUT_ROOT /
+              f"nht_fused48_{args.cap_max}_factor{args.data_factor}_probe_"
+              f"{args.variant}_{args.stop_step}{subset_suffix}").expanduser().resolve()
     if result.exists():
         raise FileExistsError(f"Output exists; choose a fresh --result-dir: {result}")
-    saved = load_config(reference / "cfg.yml")
-    values = make_probe_config(saved, args.variant, result, args.stop_step)
+    # Recover/create derived inputs from the explicit raw scene before any
+    # GPU setup or creation of the run output directory.
+    dataset = prepare_dataset(source, cache, args.data_factor)
 
     import numpy as np
     import torch
@@ -95,6 +144,14 @@ def main():
     from simple_trainer_nht import Config, Runner
     from gsplat.strategy import MCMCStrategy
 
+    defaults = Config(
+        data_dir=str(dataset), data_factor=args.data_factor,
+        native_images_factor=True, test_every=8, max_steps=30_000,
+        strategy=MCMCStrategy(cap_max=args.cap_max, verbose=True),
+        deferred_opt_feature_dim=48, color_refine_steps=3000,
+        num_workers=2, load_exposure=False, disable_video=True,
+    )
+    values = make_probe_config(asdict(defaults), args.variant, result, args.stop_step)
     values["strategy"] = MCMCStrategy(**values["strategy"])
     cfg = Config(**values)
     if not torch.cuda.is_available():
@@ -147,7 +204,8 @@ def main():
                           min(args.eval_views, len(original_valset)), dtype=int).tolist()
     runner.valset = torch.utils.data.Subset(original_valset, indices)
     metadata = {
-        "reference_run": str(reference), "variant": args.variant,
+        "source_scene": str(source), "dataset_view": str(dataset),
+        "initialization": "fresh_sfm", "variant": args.variant,
         "stop_step": args.stop_step, "schedule_max_steps": cfg.max_steps,
         "opacity_reg": cfg.opacity_reg, "seed": 42,
         "train_views": len(runner.trainset), "evaluation_is_subset": True,
