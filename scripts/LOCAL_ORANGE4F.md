@@ -132,3 +132,41 @@ an ordinary Gaussian SH PLY viewer cannot display it faithfully.
 Development validation covers shell syntax, launcher arguments and synthetic
 scene checks. Actual compilation, the scene preflight and CUDA training must
 run on the local PC.
+
+## Diagnose a poor run before retraining
+
+The first 4M/factor-2 run finished at PSNR 14.122, SSIM 0.6010 and LPIPS 0.709.
+Its late relocation counts were around 98% of all primitives. In MCMCStrategy,
+"relocated" means opacity <= 0.005 before relocation; the displayed total GS
+count does not show how many primitives remain above that threshold.
+
+Run these checks in the existing `nht` environment:
+
+```bash
+source scripts/local_cuda128_env.sh
+python scripts/check_nht_cuda.py --output /tmp/nht_cuda_check.json
+python scripts/diagnose_local_run.py --render
+```
+
+The first compares fused CUDA rendering and gradients with the unfused
+rasterizer plus the installed tinycudann network on a small synthetic scene.
+It reports numerical agreement; finite gradients alone do not establish
+correctness. It also compares the training and inference forward paths.
+
+The second summarizes the saved config, early/late relocation counts,
+validation scores and opacity/scale distributions at each saved checkpoint.
+With `--render`, it renders two training and two validation views from the
+last checkpoint through both render paths and compares raw/EMA decoder
+weights. Loading the COLMAP normalization can take time; it does not run KNN,
+initialize a new cloud, allocate optimizer states or train. Omit `--render`
+for the CPU-only report. Override `--run /path` for another experiment.
+Reports and PNG comparisons go to a fresh `diagnostics_*` subdirectory under
+the existing run. PNG panels are GT | fused EMA | unfused EMA | alpha.
+
+One hypothesis is opacity decay before sufficient supervision: the default
+opacity penalty applies to the entire cloud each step. An isolated Gaussian
+with no image gradient crosses opacity 0.005 after about 383 Adam updates
+under this run's settings, before the first relocation at step 600. Actual
+image gradients can counteract this; the simulation does not establish the
+cause of this run. Check renderer parity and saved-model coverage before
+changing the training policy. The diagnostics do not change that policy.
