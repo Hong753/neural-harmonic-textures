@@ -14,8 +14,10 @@ case "$prompt_set" in
     planargs|mushroom|layout) ;;
     *) echo 'PLANE_PROMPT_SET must be planargs, mushroom, or layout.' >&2; exit 2 ;;
 esac
-cache_root="/data/nht_cache/$(basename "$scene")"
+out="${OUTPUT_ROOT:-/data/3dgs_outputs/$(basename "$scene")/3dgs_finetuning/a100_nht_native120k}"
+cache_root="$out/priors"
 cache="${PLANE_CACHE:-$cache_root/${prompt_set}_${views}}"
+echo "Prior exports and gallery: $cache"
 # Geometry predictions do not depend on text prompts. The exporter rechecks
 # the input fingerprint and model settings before reusing any cached frame.
 geometry_root="$cache"

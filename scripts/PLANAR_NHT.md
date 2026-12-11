@@ -56,7 +56,7 @@ Without a local checkpoint, the SAM 3 exporter needs Hugging Face access
 to the official weights. `MOGE_CHECKPOINT` can point to local MoGe-3
 weights. `WITH_PIXELWISE=1` adds geometric plane masks for surfaces such
 as a desk's front panel that may receive no text-prompt mask. The output
-directory defaults to `/data/nht_cache/orange_office/planargs_96`. The
+directory defaults to `/data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/priors/planargs_96`. The
 launcher can reuse compatible MoGe and PixelwisePlanarity exports from
 the earlier `layout_96` run. `MOGE_CACHE` and `PIXELWISE_CACHE` select
 explicit geometry cache paths.
@@ -72,7 +72,7 @@ address and port 8096 in your browser.
 source /opt/anaconda3/etc/profile.d/conda.sh &&
 conda activate nht-a100 &&
 python -m http.server 8096 --bind 0.0.0.0 \
-  --directory /data/nht_cache/orange_office/planargs_96/review
+  --directory /data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/priors/planargs_96/review
 ```
 
 Select `table` and filter to matching views to inspect desks. Compare the
@@ -91,7 +91,7 @@ For an existing export, generate a gallery directly from its recorded
 prompts. This needs no model inference or retraining.
 
 ```bash
-python scripts/build_plane_review.py --cache /data/nht_cache/orange_office/layout_96
+python scripts/build_plane_review.py --cache /data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/priors/layout_96
 ```
 
 Add `--pixelwise /path/to/pixelwise` for a cache held outside the export
@@ -126,7 +126,7 @@ SOURCE=/data/colmap_scenes/orange_office \
 bash scripts/train_a100_orange4f.sh planar-moge 4
 ```
 
-The default Orange Office prior is `/data/nht_cache/orange_office/planargs_96/prior`.
+The default Orange Office prior is `/data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/priors/planargs_96/prior`.
 `PLANE_PRIOR_DIR` selects another prepared prior and `MOGE_CACHE` can
 supply a separately exported geometry cache. The new run writes to
 `/data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/planar-moge`.
@@ -156,16 +156,18 @@ For a comparison with only the fitted-plane constraints, pass the same
   A progress line containing `MoGe=` indicates an applied geometry loss.
 
 To rebuild an already prepared gallery with the MoGe panels before training,
-run `python scripts/build_plane_review.py --cache /data/nht_cache/orange_office/planargs_96`.
+run `python scripts/build_plane_review.py --cache /data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/priors/planargs_96`.
 To check the installed CUDA kernel's depth backward pass on the selected
 A100, run `CUDA_VISIBLE_DEVICES=4 python tests/test_nht_prior_depth_render.py -v`.
 
-### First test on Orange4F
+### Prepare and inspect Orange4F priors on GPU 0
 
-Use the same 15,000-update validation milestone as the existing `continuous`
-run. This passes the fixed-center warmup at 7,000, the prune-only event at
-9,000, and the first opportunity to clone at 11,000. The learning rates and
-geometry schedules still follow the full 120,000-update recipe.
+Use the registered scene as input. Prior exports and the gallery go into
+`priors/planargs_96/` alongside the `continuous/` and `planar-moge/` runs
+under the Orange4F Gaussian output directory.
+If an earlier export is still writing to the old location, stop it or let it
+finish before running the move below. Existing exports move with their
+saved frames. A symlink keeps recorded evidence paths usable.
 
 ```bash
 source /opt/anaconda3/etc/profile.d/conda.sh &&
@@ -173,21 +175,47 @@ conda activate nht-a100 &&
 cd ~/neural-harmonic-textures &&
 git pull --ff-only &&
 export SOURCE=/data/colmap_scenes/orange4f &&
-export PLANE_CACHE=/data/nht_cache/orange4f/planargs_96 &&
-gpu=4 &&
-if [[ ! -s "$PLANE_CACHE/prior/prior_manifest.json" ]]; then
-    VIEWS=96 WITH_PIXELWISE=1 bash scripts/prepare_office_planes.sh "$gpu"
+if [[ ! -d "$SOURCE/images" ]]; then
+    export SOURCE=/data/gh_workspace/data/orange_4F_first_gs_input
 fi &&
-STOP_STEP=15000 bash scripts/train_a100_orange4f.sh planar-moge "$gpu"
+export OUTPUT_ROOT=/data/3dgs_outputs/orange4f/3dgs_finetuning/a100_nht_native120k &&
+export PLANE_CACHE="$OUTPUT_ROOT/priors/planargs_96" &&
+bash scripts/move_nht_prior_outputs.sh /data/nht_cache/orange4f "$OUTPUT_ROOT/priors" layout_96 planargs_96 &&
+if [[ -s "$PLANE_CACHE/prior/prior_manifest.json" ]]; then
+    python scripts/build_plane_review.py --cache "$PLANE_CACHE"
+else
+    PLANE_PROMPT_SET=planargs VIEWS=96 WITH_PIXELWISE=1 bash scripts/prepare_office_planes.sh 0
+fi
 ```
 
-Under `/data/3dgs_outputs/orange4f/3dgs_finetuning/a100_nht_native120k`, compare
-`planar-moge_probe15000/stats/val_step14999.json` with
-`continuous/stats/val_subset_step14999.json` on the same 16 held-out images.
-The short run's `renders/` contains the corresponding image comparisons.
-`STOP_STEP` is scoped to the last command. Run
-`bash scripts/train_a100_orange4f.sh planar-moge "$gpu"` for a fresh full run
-in `planar-moge/`, reusing the prepared prior.
+Once the first `Plane review` line appears, serve the gallery from a
+second terminal. Refresh it after the LiDAR fit to inspect the final
+overlays and the interactive 3D planes.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+python -m http.server 8097 --bind 0.0.0.0 \
+  --directory /data/3dgs_outputs/orange4f/3dgs_finetuning/a100_nht_native120k/priors/planargs_96/review
+```
+
+### First Orange4F training comparison
+
+After inspecting the priors, use the original preparation terminal to
+start a 15,000-update test. This matches an existing validation milestone
+for the `continuous` run, passes the fixed-center warmup at 7,000, the
+prune-only event at 9,000, and the first opportunity to clone at 11,000.
+The learning rates and geometry schedules follow the full 120,000-update recipe.
+
+```bash
+STOP_STEP=15000 bash scripts/train_a100_orange4f.sh planar-moge 0
+```
+
+Under `$OUTPUT_ROOT`, compare `planar-moge_probe15000/stats/val_step14999.json`
+with `continuous/stats/val_subset_step14999.json` on the same 16 held-out
+images. The short run's `renders/` contains the corresponding image
+comparisons. Run `bash scripts/train_a100_orange4f.sh planar-moge 0` for a
+fresh full run in `planar-moge/`, reusing the prepared prior.
 
 ### Train a LiDAR-only comparison on Orange Office
 
@@ -246,7 +274,7 @@ LiDAR-only experiment uses neither external model.
 source /opt/anaconda3/etc/profile.d/conda.sh &&
 cd ~/neural-harmonic-textures &&
 SCENE=/data/colmap_scenes/orange_office &&
-CACHE=/data/nht_cache/orange_office/plane_evidence &&
+CACHE=/data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/priors/plane_evidence &&
 CUDA_VISIBLE_DEVICES=4 bash scripts/setup_nht_plane_model.sh moge3 &&
 conda activate nht-moge3 &&
 CUDA_VISIBLE_DEVICES=4 python scripts/prepare_nht_plane_evidence.py \

@@ -33,11 +33,11 @@ export GPU="$gpu"
 
 export SOURCE="${SOURCE:-/data/colmap_scenes/orange4f}"
 scene_name="$(basename "$SOURCE")"
+out="${OUTPUT_ROOT:-/data/3dgs_outputs/$scene_name/3dgs_finetuning/a100_nht_native120k}"
 if [[ "$arm" == planar-moge ]]; then
-    prior_root="${PLANE_CACHE:-/data/nht_cache/$scene_name/${PLANE_PROMPT_SET:-planargs}_${VIEWS:-96}}"
+    prior_root="${PLANE_CACHE:-$out/priors/${PLANE_PROMPT_SET:-planargs}_${VIEWS:-96}}"
     export PLANE_PRIOR_DIR="${PLANE_PRIOR_DIR:-$prior_root/prior}"
 fi
-out="${OUTPUT_ROOT:-/data/3dgs_outputs/$scene_name/3dgs_finetuning/a100_nht_native120k}"
 export MAX_STEPS=120000 STOP_STEP="${STOP_STEP:-120000}"
 if [[ ! "$STOP_STEP" =~ ^[1-9][0-9]{0,5}$ ]] || (( STOP_STEP > MAX_STEPS )); then
     echo "STOP_STEP must be an integer between 1 and $MAX_STEPS." >&2
