@@ -203,3 +203,27 @@ CUDA_VISIBLE_DEVICES=4 python scripts/render_a100_trajectories.py \
   --path coverage --coverage-passes 5 --random-frames 18000 --fps 30 \
   --seed 42 --serve-port 8094
 ```
+
+### Explore Orange4F and replay the recorded trajectory at 3 fps
+
+To render a single more exploratory trajectory, choose `--path explore`.
+The seed controls the route and the camera offsets. `--explore-offset-scale`
+controls displacement from the capture and `--explore-angle-deg` controls
+how far the camera can turn. The terminal reports the realized deviations.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+CUDA_VISIBLE_DEVICES=4 python scripts/render_a100_trajectories.py \
+  --continuous-root /data/3dgs_outputs/orange4f/3dgs_finetuning/a100_nht_native120k \
+  --path explore --include-recorded --seed 42 \
+  --explore-offset-scale 1.25 --explore-angle-deg 35 --fps 3 --serve-port 8096
+```
+
+Explore defaults to one output frame per registered camera. Orange4F has
+3,539 cameras, so each video runs for 19 minutes 39.7 seconds at 3 fps.
+`explore_rgb.mp4` and `explore_alpha.mp4` use the same novel poses.
+`recorded_gt_nht.mp4` shows the photographs and NHT renders side by side
+in filename order. All three files use the checkpoint printed at launch.
