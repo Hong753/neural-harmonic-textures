@@ -133,3 +133,34 @@ server and select the run. For an interactive 3D view of a saved model, run
 `bash scripts/view.sh --ckpt /path/to/ckpt_6999_rank0.pt --gpu 7 --port 8084`.
 Both listeners bind to `0.0.0.0`. When connecting through a different address,
 pass `--public-host SERVER_IP` to either command to set the printed link.
+
+### Export the continuous camera paths
+
+Run this on the A100 host, choosing an available GPU. The command selects the
+highest saved update past the 7k position warmup across `continuous*` runs.
+It prints the checkpoint and the destination before rendering.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+CUDA_VISIBLE_DEVICES=4 python scripts/render_a100_trajectories.py \
+  --continuous-root /data/3dgs_outputs/orange4f/3dgs_finetuning/a100_nht_native120k \
+  --seed 42 --serve-port 8091
+```
+
+`recorded_gt_nht.mp4` shows the photograph on the left and the NHT render
+on the right for every registered pose in filename order, including train and
+held-out views. The novel path follows a seeded segment of the capture with a
+small smooth offset. `random_rgb.mp4` and `random_alpha.mp4` show identical
+poses for eight seconds at 30 fps. In the alpha video, dark pixels indicate
+low accumulated opacity along the ray.
+
+The MP4s are saved under the selected run in
+`trajectory_videos/update<update>_seed42_frames240_fps30/`. The server binds
+to `0.0.0.0` after encoding and prints direct links. Use `--public-host`
+when the address in the SSH session differs from the browser address.
+To compare fixed centers at identical novel poses, replace `--continuous-root ROOT`
+with `--run ROOT/fixed --path random` and select the same update with
+`--update`. Keep the same seed and frame count.
