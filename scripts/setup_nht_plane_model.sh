@@ -21,12 +21,11 @@ case "${1:-}" in
 esac
 [[ $# -eq 1 ]] || { echo 'Specify one model per setup invocation.' >&2; exit 2; }
 
-conda_exe="${CONDA_EXE:-conda}"
-source "$("$conda_exe" info --base)/etc/profile.d/conda.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/nht_conda.sh"
 if ! conda run -n "$env_name" python -V >/dev/null 2>&1; then
     conda create -y -n "$env_name" --override-channels -c conda-forge "python=$python_version" pip
 fi
-conda activate "$env_name"
+nht_conda_activate "$env_name"
 export PYTHONNOUSERSITE=1
 unset PYTHONPATH
 python - "$python_version" <<'PY'

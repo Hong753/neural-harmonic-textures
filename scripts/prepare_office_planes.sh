@@ -2,7 +2,7 @@
 # Export image evidence, discover measured 3D planes and write inspectable outputs.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-source "$("${CONDA_EXE:-conda}" info --base)/etc/profile.d/conda.sh"
+source scripts/nht_conda.sh
 if (( $# > 1 )); then echo 'Usage: bash scripts/prepare_office_planes.sh [GPU_ID]' >&2; exit 2; fi
 if [[ -n "${1:-}" ]]; then export CUDA_VISIBLE_DEVICES="$1"; fi
 
@@ -47,7 +47,7 @@ setup_model() {
     if ! conda run -n "$env_name" python -c "import $package" >/dev/null 2>&1; then
         bash scripts/setup_nht_plane_model.sh "$model"
     fi
-    conda activate "$env_name"
+    nht_conda_activate "$env_name"
 }
 
 shared=(--source "$scene" --views "$views")
@@ -56,7 +56,7 @@ python scripts/prepare_nht_plane_evidence.py --backend sam3 --prompt-set "$promp
     --output "$cache/sam3" --previews
 evidence=(--evidence "$cache/sam3")
 review_args=(--cache "$cache")
-conda activate nht-a100
+nht_conda_activate nht-a100
 python scripts/build_plane_review.py "${review_args[@]}"
 
 setup_model moge3 moge.model.v3
@@ -73,7 +73,7 @@ if [[ "${WITH_PIXELWISE:-0}" == 1 ]]; then
     review_args+=(--pixelwise "$px_cache")
 fi
 
-conda activate nht-a100
+nht_conda_activate nht-a100
 python scripts/nht_planar_precompute.py --source "$scene" --output "$prior" --discover "${evidence[@]}"
 python scripts/inspect_nht_planes.py --run "$prior" --source "$scene" --output "$cache/projections" --views 6
 python scripts/build_plane_review.py "${review_args[@]}"
