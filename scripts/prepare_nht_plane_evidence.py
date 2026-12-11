@@ -21,7 +21,14 @@ MODELS = {
     "pixelwise-planarity": "alpayozkan/pxwplanar-moge2-planarity",
     "sam3": "facebook/sam3",
 }
+# PlanarGS §4, Implementation Details: https://arxiv.org/html/2510.23930v1#S4
+PLANARGS_PROMPTS = ("wall", "floor", "door", "screen", "window", "ceiling", "table")
 LAYOUT_PROMPTS = ("wall", "floor", "ceiling")
+PROMPT_SETS = {
+    "planargs": PLANARGS_PROMPTS,
+    "mushroom": PLANARGS_PROMPTS + ("blackboard", "sofa"),
+    "layout": LAYOUT_PROMPTS,
+}
 
 
 def select_inputs(source, views):
@@ -210,7 +217,7 @@ def save_previews(output):
 
 
 def export(source, output, backend, model, views, max_side, tokens, device, *,
-           prompts=LAYOUT_PROMPTS, threshold=.5, previews=False):
+           prompts=PLANARGS_PROMPTS, threshold=.5, previews=False):
     source, output = source.expanduser().resolve(), output.expanduser().resolve()
     if output.is_relative_to(source):
         raise ValueError("Choose an output directory outside the input scene")
@@ -276,7 +283,10 @@ def main():
     ap.add_argument("--output", type=Path, required=True, help="Separate cache directory for this backend")
     ap.add_argument("--backend", choices=MODELS)
     ap.add_argument("--model", help="HF model ID or local checkpoint; SAM 3 uses facebook/sam3 or a local sam3.pt")
-    ap.add_argument("--prompt", action="append", help="Repeat for each SAM 3 concept (defaults: wall, floor, ceiling)")
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument("--prompt-set", choices=PROMPT_SETS,
+                       help="SAM 3 prompt set: planargs (default, Replica/ScanNet++), mushroom or legacy layout")
+    group.add_argument("--prompt", action="append", help="Repeat for each concept in a custom SAM 3 prompt list")
     ap.add_argument("--score-threshold", type=float, help="SAM 3 minimum detection confidence (default: 0.5)")
     ap.add_argument("--previews", action="store_true", help="Write RGB overlays to OUTPUT/previews after mask export")
     ap.add_argument("--preview-only", action="store_true", help="Generate overlays from an existing OUTPUT cache")
@@ -286,12 +296,14 @@ def main():
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
     if args.preview_only:
+        if args.prompt_set is not None or args.prompt is not None:
+            ap.error("Preview colors and labels use the prompts recorded in the existing cache")
         save_previews(args.output.expanduser().resolve())
         return
     if args.source is None or args.backend is None:
         ap.error("Export requires --source and --backend")
-    if args.backend != "sam3" and (args.prompt is not None or args.score_threshold is not None):
-        ap.error("--prompt and --score-threshold apply only to --backend sam3")
+    if args.backend != "sam3" and any(x is not None for x in (args.prompt, args.prompt_set, args.score_threshold)):
+        ap.error("--prompt, --prompt-set and --score-threshold apply only to --backend sam3")
     if args.backend == "sam3" and args.num_tokens is not None:
         ap.error("--backend sam3 uses its own tokenization; omit --num-tokens")
     if args.backend == "moge3" and args.previews:
@@ -299,7 +311,7 @@ def main():
     threshold = args.score_threshold if args.score_threshold is not None else .5
     if not 0 < threshold < 1:
         ap.error("--score-threshold must be between zero and one")
-    prompts = [p.strip() for p in (args.prompt or LAYOUT_PROMPTS)]
+    prompts = [p.strip() for p in (args.prompt or PROMPT_SETS[args.prompt_set or "planargs"])]
     if any(not p for p in prompts) or len(prompts) != len(set(prompts)):
         ap.error("Supply distinct, nonempty prompts")
     tokens = args.num_tokens if args.num_tokens is not None else (2500 if args.backend == "moge3" else 1600)

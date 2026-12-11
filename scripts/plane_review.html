@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Plane review</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.45 Inter, system-ui, sans-serif; color: #eef2f3; background: #111518; }
+    * { box-sizing: border-box; }
+    body { max-width: 1560px; margin: 0 auto; padding: 24px clamp(14px, 3vw, 48px) 48px; }
+    header, .frame-controls, .mask-settings, .card-head, .prompt-list { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    header { justify-content: space-between; margin-bottom: 20px; }
+    h1 { margin: 0; font-size: clamp(24px, 3vw, 36px); line-height: 1.2; font-weight: 600; letter-spacing: -.045em; }
+    button, select, .cloud-link { font: inherit; font-size: .88rem; color: inherit; padding: 6px 11px; border: 1px solid #475057; border-radius: 6px; background: #22282d; }
+    button, select, input { cursor: pointer; }
+    button:hover:enabled, .cloud-link:hover { background: #323b41; }
+    :focus-visible { outline: 2px solid #8edbcb; outline-offset: 3px; }
+    button:disabled, input:disabled { opacity: .45; cursor: default; }
+    .cloud-link { text-decoration: none; }
+    .toolbar { padding: 14px 0 18px; border-block: 1px solid #394147; display: grid; gap: 13px; }
+    .frame-controls select { min-width: 0; max-width: min(560px, 100%); flex: 1; }
+    .frame-controls button { min-width: 42px; }
+    label, .small, .status { font-size: .86rem; color: #c6cfd4; }
+    .counter { color: #a9b5bd; font-variant-numeric: tabular-nums; }
+    .frame-controls label { color: inherit; }
+    .mask-settings { gap: 12px 28px; }
+    .mask-settings label { display: inline-flex; align-items: center; gap: 8px; }
+    input { accent-color: #99d9c9; }
+    input[type="range"] { max-width: 110px; }
+    .prompt-list { gap: 6px; }
+    .prompt { border-radius: 99px; display: inline-flex; align-items: center; gap: 6px; background: transparent; }
+    .prompt[aria-pressed="true"] { color: #fff; border-color: #cfdbdf; background: #394348; }
+    .dot { width: .65rem; height: .65rem; border-radius: 50%; display: inline-block; }
+    main { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 16px; padding-block-start: 18px; }
+    figure { margin: 0; min-width: 0; }
+    .card-head { justify-content: space-between; margin-bottom: 7px; }
+    .card-head strong { font-size: .96rem; font-weight: 590; }
+    .card-head span { color: #acb8be; font-size: .79rem; }
+    .surface { border: 1px solid #384047; border-radius: 5px; overflow: hidden; background: #090c0e; }
+    .stack { position: relative; }
+    .surface img { display: block; width: 100%; }
+    canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+    .state { margin: 0; padding: 12px; color: #bfcbd0; font-size: .85rem; }
+    .state:empty, #notice:empty, [hidden] { display: none !important; }
+    #notice { margin-top: 18px; }
+    @media (max-width: 700px) {
+      main { grid-template-columns: minmax(0, 1fr); }
+      .card-head { margin-bottom: 4px; }
+      .frame-controls select { min-width: 120px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Plane review</h1>
+    <a id="cloud" class="cloud-link" hidden>Explore 3D planes ↗</a>
+  </header>
+  <div id="toolbar" class="toolbar" hidden>
+    <div class="frame-controls">
+      <label for="frame">Training view</label>
+      <button id="prev" aria-label="Previous view" title="Previous view (←)">←</button>
+      <select id="frame"></select>
+      <button id="next" aria-label="Next view" title="Next view (→)">→</button>
+      <span id="position" class="small counter"></span>
+    </div>
+    <div class="prompt-list" id="prompts" role="group" aria-label="SAM 3 prompt"></div>
+    <div class="mask-settings">
+      <label><input id="matches" type="checkbox"> Only views with this prompt</label>
+      <label>Mask opacity <input id="opacity" type="range" min="0" max="100" value="55"> <output id="opacity-value" for="opacity">55%</output></label>
+    </div>
+  </div>
+  <p class="status" id="notice" role="status" aria-live="polite"></p>
+  <main id="panels" hidden>
+    <figure><figcaption class="card-head"><strong>Original RGB</strong></figcaption>
+      <div class="surface"><img id="rgb" alt="Original training photograph"><p class="state" id="rgb-state"></p></div>
+    </figure>
+    <figure><figcaption class="card-head"><strong>SAM 3 masks</strong><span id="sam-caption"></span></figcaption>
+      <div class="surface"><div class="stack"><img id="backdrop" alt="Training photograph with the selected prompt masks"><canvas id="overlay" aria-hidden="true"></canvas></div><p class="state" id="mask-state"></p></div>
+    </figure>
+    <figure id="pw-panel"><figcaption class="card-head"><strong>PixelwisePlanarity</strong><span>Image-plane instances</span></figcaption>
+      <div class="surface"><img id="pw" alt="PixelwisePlanarity plane masks on this training photograph"><p class="state" id="pw-state"></p></div>
+    </figure>
+    <figure id="lidar-panel"><figcaption class="card-head"><strong id="lidar-title">Fitted LiDAR planes</strong><span>Colors show 3D plane IDs</span></figcaption>
+      <div class="surface"><img id="lidar" alt="LiDAR plane labels projected onto this training photograph"><p class="state" id="lidar-state"></p></div>
+    </figure>
+  </main>
+  <script src="review-data.js"></script>
+  <script>
+    (() => {
+      "use strict";
+      const el = id => document.getElementById(id);
+      const data = window.PLANE_REVIEW;
+      if (!data || !Array.isArray(data.frames)) {
+        el("notice").textContent = "Review data could not be loaded. Open the gallery from its exported directory.";
+        return;
+      }
+      if (data.cloud) { el("cloud").href = data.cloud; el("cloud").hidden = false; }
+      if (!data.frames.length) {
+        el("notice").textContent = "The export contains no training views.";
+        return;
+      }
+      const frames = data.frames, prompts = data.prompts, colors = data.colors;
+      const base = el("backdrop"), overlay = el("overlay"), filter = el("matches"), picker = el("frame");
+      let promptId = 0, frameId = 0, visible = [], generation = 0, classMap = null;
+      const buttons = [];
+      const matchesPerPrompt = prompts.map((_, n) => frames.filter(f => (f.hits || [])[n] > 0).length);
+      ["All prompts", ...prompts].forEach((name, i) => {
+        const button = document.createElement("button");
+        button.type = "button"; button.className = "prompt";
+        if (i) {
+          const swatch = document.createElement("span");
+          swatch.className = "dot"; swatch.style.backgroundColor = "rgb(" + colors[i - 1].join(",") + ")";
+          button.append(swatch);
+          button.title = name + " masks in " + matchesPerPrompt[i - 1] + " of " + frames.length + " training views";
+        }
+        button.append(document.createTextNode(name));
+        button.addEventListener("click", () => {
+          promptId = i;
+          if (!i) filter.checked = false;
+          updateViews();
+        });
+        el("prompts").append(button); buttons.push(button);
+      });
+
+      function updateMask() {
+        overlay.hidden = true;
+        el("sam-caption").textContent = promptId
+          ? prompts[promptId - 1] + " · present in " + matchesPerPrompt[promptId - 1] + "/" + frames.length + " views"
+          : "All prompts";
+        if (!classMap) return;
+        const ctx = overlay.getContext("2d");
+        const layer = ctx.createImageData(overlay.width, overlay.height);
+        let painted = 0;
+        for (let k = 0; k < classMap.length; k += 4) {
+          const id = classMap[k];
+          if (!id || (promptId && promptId !== id)) continue;
+          const color = colors[id - 1];
+          if (!color) continue;
+          layer.data[k] = color[0]; layer.data[k + 1] = color[1]; layer.data[k + 2] = color[2]; layer.data[k + 3] = 255;
+          painted++;
+        }
+        ctx.putImageData(layer, 0, 0);
+        overlay.hidden = !painted;
+        el("mask-state").textContent = painted ? "" : promptId ? "No retained “" + prompts[promptId - 1] + "” mask in this view." : "No retained SAM 3 masks in this view.";
+      }
+
+      function showPicture(id, src, empty) {
+        const img = el(id), status = el(id + "-state");
+        img.onload = null; img.onerror = null; img.hidden = true;
+        if (!src) {
+          img.removeAttribute("src"); status.textContent = empty; return;
+        }
+        status.textContent = "Loading…";
+        img.onload = () => { img.hidden = false; status.textContent = ""; };
+        img.onerror = () => { img.hidden = true; status.textContent = "Image could not be loaded."; };
+        img.src = src;
+        if (img.complete && img.naturalWidth) img.onload();
+      }
+
+      function displayFrame() {
+        const ticket = ++generation, f = frames[frameId];
+        const pos = visible.indexOf(frameId);
+        el("panels").hidden = pos < 0;
+        el("prev").disabled = pos <= 0; el("next").disabled = pos < 0 || pos + 1 >= visible.length;
+        picker.disabled = pos < 0;
+        el("position").textContent = pos < 0 ? "0 views" : (pos + 1) + " / " + visible.length;
+        if (pos < 0) {
+          el("notice").textContent = "No training views contain a retained mask for this prompt.";
+          classMap = null; return;
+        }
+        el("notice").textContent = ""; picker.value = String(frameId);
+        showPicture("rgb", f.rgb, "No RGB image saved.");
+        showPicture("pw", f.pixelwise, "No PixelwisePlanarity overlay for this view.");
+        showPicture("lidar", f.projection, "No LiDAR projection for this view.");
+        base.hidden = false;
+        base.onerror = () => { base.hidden = true; el("mask-state").textContent = "RGB image could not be loaded."; };
+        base.src = f.rgb;
+        classMap = null; updateMask();
+        el("mask-state").textContent = f.mask ? "Loading mask…" : "No SAM 3 mask file for this view.";
+        if (!f.mask) return;
+        const map = new Image();
+        map.onload = () => {
+          if (ticket !== generation) return;
+          const temp = document.createElement("canvas");
+          temp.width = map.naturalWidth; temp.height = map.naturalHeight;
+          const ctx = temp.getContext("2d");
+          try {
+            ctx.drawImage(map, 0, 0);
+            classMap = ctx.getImageData(0, 0, temp.width, temp.height).data;
+            overlay.width = temp.width; overlay.height = temp.height;
+            updateMask();
+            if (base.hidden) el("mask-state").textContent = "RGB image could not be loaded.";
+          } catch {
+            el("mask-state").textContent = "Mask pixels could not be read. Open this page through the gallery HTTP server.";
+          }
+        };
+        map.onerror = () => { if (ticket === generation) el("mask-state").textContent = "Mask image could not be loaded."; };
+        map.src = f.mask;
+      }
+
+      function updateViews() {
+        buttons.forEach((b, i) => b.setAttribute("aria-pressed", String(i === promptId)));
+        filter.disabled = promptId === 0;
+        const previous = frameId;
+        visible = frames.map((_, i) => i).filter(i => !filter.checked || (frames[i].hits || [])[promptId - 1] > 0);
+        if (!visible.includes(frameId)) frameId = visible.length ? visible[0] : -1;
+        picker.replaceChildren(...visible.map(i => new Option(frames[i].name, String(i))));
+        if (classMap && previous === frameId && visible.length) {
+          picker.value = String(frameId);
+          const pos = visible.indexOf(frameId);
+          el("prev").disabled = pos === 0; el("next").disabled = pos + 1 >= visible.length;
+          el("position").textContent = (pos + 1) + " / " + visible.length;
+          updateMask();
+        } else displayFrame();
+      }
+      function move(direction) {
+        const next = visible[visible.indexOf(frameId) + direction];
+        if (next === undefined) return;
+        frameId = next; displayFrame();
+      }
+      el("prev").onclick = () => move(-1); el("next").onclick = () => move(1);
+      picker.onchange = () => { frameId = Number(picker.value); displayFrame(); };
+      filter.onchange = updateViews;
+      el("opacity").oninput = event => {
+        overlay.style.opacity = Number(event.target.value) / 100;
+        el("opacity-value").value = event.target.value + "%";
+      };
+      document.addEventListener("keydown", event => {
+        if (event.altKey || event.ctrlKey || event.metaKey || /^(INPUT|SELECT|TEXTAREA)$/.test(event.target.tagName)) return;
+        if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+          event.preventDefault(); move(event.key === "ArrowLeft" ? -1 : 1);
+        }
+      });
+      overlay.style.opacity = .55;
+      if (data.projectionLabel) el("lidar-title").textContent = data.projectionLabel;
+      el("pw-panel").hidden = !frames.some(f => f.pixelwise);
+      el("lidar-panel").hidden = !frames.some(f => f.projection);
+      el("toolbar").hidden = false;
+      updateViews();
+    })();
+  </script>
+</body>
+</html>

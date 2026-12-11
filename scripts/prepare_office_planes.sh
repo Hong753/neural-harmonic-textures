@@ -9,7 +9,27 @@ if [[ -n "${1:-}" ]]; then export CUDA_VISIBLE_DEVICES="$1"; fi
 scene="${SOURCE:-/data/colmap_scenes/orange_office}"
 views="${VIEWS:-96}"
 if ! [[ "$views" =~ ^[1-9][0-9]*$ ]]; then echo 'VIEWS must be a positive integer.' >&2; exit 2; fi
-cache="${PLANE_CACHE:-/data/nht_cache/$(basename "$scene")/layout_${views}}"
+prompt_set="${PLANE_PROMPT_SET:-planargs}"
+case "$prompt_set" in
+    planargs|mushroom|layout) ;;
+    *) echo 'PLANE_PROMPT_SET must be planargs, mushroom, or layout.' >&2; exit 2 ;;
+esac
+cache_root="/data/nht_cache/$(basename "$scene")"
+cache="${PLANE_CACHE:-$cache_root/${prompt_set}_${views}}"
+# Geometry predictions do not depend on text prompts. The exporter rechecks
+# the input fingerprint and model settings before reusing any cached frame.
+geometry_root="$cache"
+if [[ ! -v PLANE_CACHE && "$prompt_set" != layout ]]; then
+    geometry_root="$cache_root/layout_${views}"
+fi
+moge_cache="${MOGE_CACHE:-$cache/moge3}"
+px_cache="${PIXELWISE_CACHE:-$cache/pixelwise}"
+if [[ ! -v MOGE_CACHE && ! -e "$moge_cache" && -f "$geometry_root/moge3/manifest.json" ]]; then
+    moge_cache="$geometry_root/moge3"
+fi
+if [[ ! -v PIXELWISE_CACHE && ! -e "$px_cache" && -f "$geometry_root/pixelwise/manifest.json" ]]; then
+    px_cache="$geometry_root/pixelwise"
+fi
 prior="$cache/prior"
 if [[ -e "$prior" ]]; then
     echo "Prior output already exists: $prior. Inspect it, or set PLANE_CACHE to a fresh directory." >&2
@@ -32,22 +52,27 @@ setup_model() {
 
 shared=(--source "$scene" --views "$views")
 setup_model sam3 sam3.model.sam3_image_processor
-python scripts/prepare_nht_plane_evidence.py --backend sam3 "${sam_args[@]}" "${shared[@]}" \
+python scripts/prepare_nht_plane_evidence.py --backend sam3 --prompt-set "$prompt_set" "${sam_args[@]}" "${shared[@]}" \
     --output "$cache/sam3" --previews
 evidence=(--evidence "$cache/sam3")
+review_args=(--cache "$cache")
+conda activate nht-a100
+python scripts/build_plane_review.py "${review_args[@]}"
 
 setup_model moge3 moge.model.v3
 python scripts/prepare_nht_plane_evidence.py --backend moge3 "${moge_args[@]}" "${shared[@]}" \
-    --output "$cache/moge3"
-evidence+=(--evidence "$cache/moge3")
+    --output "$moge_cache"
+evidence+=(--evidence "$moge_cache")
 
 if [[ "${WITH_PIXELWISE:-0}" == 1 ]]; then
     setup_model pixelwise pxwplanar.inference.planarity.moge_inference
     python scripts/prepare_nht_plane_evidence.py --backend pixelwise-planarity "${shared[@]}" \
-        --output "$cache/pixelwise" --previews
-    evidence+=(--evidence "$cache/pixelwise")
+        --output "$px_cache" --previews
+    evidence+=(--evidence "$px_cache")
+    review_args+=(--pixelwise "$px_cache")
 fi
 
 conda activate nht-a100
 python scripts/nht_planar_precompute.py --source "$scene" --output "$prior" --discover "${evidence[@]}"
 python scripts/inspect_nht_planes.py --run "$prior" --source "$scene" --output "$cache/projections" --views 6
+python scripts/build_plane_review.py "${review_args[@]}"

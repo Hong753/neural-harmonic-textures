@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fitted LiDAR planes</title>
+<style>
+:root{color-scheme:dark;font-family:Inter,system-ui,sans-serif;background:#15191d;color:#f1f4f5}
+*{box-sizing:border-box}body{margin:0}main{max-width:1600px;margin:auto;padding:1rem clamp(1rem,3vw,3rem)}
+a{color:#9ddccf}h1{font-size:clamp(1.45rem,3vw,2rem);margin:.8rem 0}header,.controls,footer{display:flex;align-items:center;gap:.8rem 1.2rem;flex-wrap:wrap}
+header{justify-content:space-between}.controls{padding:.8rem 0}input,button{font:inherit;color:inherit;accent-color:#82d4bf}
+input[type=number],button{background:#263137;border:1px solid #63717a;border-radius:5px;padding:.4rem .6rem}input[type=number]{width:7rem}
+label{display:inline-flex;align-items:center;gap:.45rem}button{cursor:pointer}
+canvas{display:block;width:100%;height:clamp(300px,68vh,900px);background:#101619;border:1px solid #3d474c;border-radius:6px;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}footer{justify-content:space-between;color:#c3cccf;padding:.7rem 0;font-size:.9rem}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Fitted LiDAR planes</h1><a href="index.html">Back to camera views</a></header>
+<div class="controls">
+<label>Plane ID <input id="plane" type="number" min="0" step="1" list="ids" placeholder="All planes"><datalist id="ids"></datalist></label>
+<label><input id="unknown" type="checkbox" checked>Show unassigned points</label>
+<label>Point size <input id="size" type="range" min="1" max="8" step=".5" value="2"></label>
+<button id="fit" type="button">Fit view</button>
+</div>
+<canvas id="cloud" aria-label="Interactive 3D preview of measured LiDAR planes" tabindex="0"></canvas>
+<footer><span id="status" role="status" aria-live="polite"></span><span>Drag to rotate · Shift-drag to pan · Scroll to zoom</span></footer>
+</main>
+<script id="cloud-metadata" type="application/json">{{CLOUD_METADATA}}</script>
+<script id="cloud-points" type="application/octet-stream">{{CLOUD_POINTS}}</script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+function start() {
+  const meta = JSON.parse(byId("cloud-metadata").textContent);
+  const groups = new Map();
+  let count = 0;
+  for (const [label, size] of meta.groups) {
+    groups.set(label, {start:count, size});
+    count += size;
+  }
+  const status = byId("status"), canvas = byId("cloud");
+  if (!count) { status.textContent = "The preview contains no LiDAR points."; return; }
+  const gl = canvas.getContext("webgl", {antialias:false});
+  if (!gl) { status.textContent = "WebGL is unavailable. Open plane_preview.ply in a point-cloud viewer."; return; }
+  const binary = atob(byId("cloud-points").textContent);
+  const bytes = new Uint8Array(binary.length);
+  for (let i=0; i<bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+  byId("cloud-points").remove();
+  if (bytes.length !== count * 16) throw new Error("The point data is incomplete.");
+  const points = new DataView(bytes.buffer);
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, bytes, gl.STATIC_DRAW);
+
+  const program = gl.createProgram();
+  function shader(type, source) {
+    const part = gl.createShader(type);
+    gl.shaderSource(part, source);
+    gl.compileShader(part);
+    if (!gl.getShaderParameter(part, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(part));
+    gl.attachShader(program, part);
+  }
+  shader(gl.VERTEX_SHADER, `
+    attribute vec3 position, color;
+    uniform vec3 focus, right, up, toward;
+    uniform vec2 aspect;
+    uniform float scale, pointSize;
+    varying lowp vec3 rgb;
+    void main() {
+      vec3 p = (position - focus) * scale;
+      float z = dot(p, toward);
+      gl_Position = vec4(aspect * vec2(dot(p,right),dot(p,up)), -z/(1.0+abs(z)), 1.0);
+      gl_PointSize = pointSize;
+      rgb = color;
+    }`);
+  shader(gl.FRAGMENT_SHADER, `
+    precision mediump float;
+    varying lowp vec3 rgb;
+    void main() {
+      vec2 p = gl_PointCoord * 2.0 - 1.0;
+      if (dot(p,p) > 1.0) discard;
+      gl_FragColor = vec4(rgb, 1.0);
+    }`);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  function attribute(name, type, normalized, offset) {
+    const index = gl.getAttribLocation(program, name);
+    gl.enableVertexAttribArray(index);
+    gl.vertexAttribPointer(index, 3, type, normalized, 16, offset);
+  }
+  attribute("position", gl.FLOAT, false, 0);
+  attribute("color", gl.UNSIGNED_BYTE, true, 12);
+  const uniform = Object.fromEntries(["focus","right","up","toward","aspect","scale","pointSize"]
+    .map(name => [name, gl.getUniformLocation(program,name)]));
+  gl.clearColor(.06,.085,.095,1);
+  gl.enable(gl.DEPTH_TEST);
+
+  const plane = byId("plane"), unknown = byId("unknown"), size = byId("size");
+  const unassigned = groups.get(-1)?.size || 0;
+  // Suggest the most populated planes; typing any existing ID also works.
+  const ranked = [...groups].filter(([id]) => id >= 0).sort((a,b) => b[1].size-a[1].size);
+  for (const [id, group] of ranked.slice(0,256)) {
+    const opt = document.createElement("option");
+    opt.value = String(id);
+    opt.label = group.size.toLocaleString() + " points";
+    byId("ids").appendChild(opt);
+  }
+  function selected() {
+    if (!plane.validity.valid) return {start:0,size:0};
+    if (plane.value !== "") return groups.get(Number(plane.value)) || {start:0,size:0};
+    return unknown.checked ? {start:0,size:count} : {start:unassigned,size:count-unassigned};
+  }
+  let focus = [0,0,0], radius = 1, azimuth = -.9, elevation = .48;
+  function axes() {
+    const a = Math.cos(azimuth), b = Math.sin(azimuth), c = Math.cos(elevation), d = Math.sin(elevation);
+    return {right:[-b,a,0], up:[-d*a,-d*b,c], toward:[c*a,c*b,d]};
+  }
+  function draw() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.round(canvas.clientWidth*dpr)), h = Math.max(1, Math.round(canvas.clientHeight*dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    gl.viewport(0,0,w,h);
+    gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    const basis = axes();
+    for (const key of ["right","up","toward"]) gl.uniform3fv(uniform[key], basis[key]);
+    gl.uniform3fv(uniform.focus,focus);
+    gl.uniform2f(uniform.aspect,Math.min(1,h/w),Math.min(1,w/h));
+    gl.uniform1f(uniform.scale,.92/radius);
+    gl.uniform1f(uniform.pointSize,Number(size.value)*dpr);
+    const group = selected();
+    gl.drawArrays(gl.POINTS, group.start, group.size);
+  }
+  function update() {
+    unknown.disabled = plane.value !== "";
+    const group = selected();
+    if (plane.value !== "" && !group.size) status.textContent = "No sampled points have this plane ID.";
+    else status.textContent = group.size.toLocaleString() + " / " + count.toLocaleString() + " preview points · " + ranked.length.toLocaleString() + " assigned planes";
+    draw();
+  }
+  function fit() {
+    const group = selected();
+    if (!group.size) return;
+    const lo = [Infinity,Infinity,Infinity], hi = [-Infinity,-Infinity,-Infinity];
+    for (let i = group.start; i < group.start + group.size; i++) {
+      for (let axis=0; axis<3; axis++) {
+        const v = points.getFloat32(i*16 + axis*4,true);
+        lo[axis] = Math.min(lo[axis],v); hi[axis] = Math.max(hi[axis],v);
+      }
+    }
+    focus = lo.map((v,j)=>(v+hi[j])/2);
+    radius = Math.max(1e-4,Math.hypot(...lo.map((v,j)=>(hi[j]-v)/2)));
+    draw();
+  }
+  let drag = null;
+  canvas.onpointerdown = e => {
+    canvas.setPointerCapture(e.pointerId);
+    drag = {id:e.pointerId,x:e.clientX,y:e.clientY,pan:e.shiftKey || e.button===2};
+  };
+  canvas.oncontextmenu = e => e.preventDefault();
+  canvas.onpointermove = e => {
+    if (!drag || drag.id !== e.pointerId) return;
+    const dx=e.clientX-drag.x, dy=e.clientY-drag.y;
+    drag.x=e.clientX; drag.y=e.clientY;
+    if (drag.pan) {
+      const {right,up} = axes(), scale = 2*radius/(.92*Math.min(canvas.clientWidth,canvas.clientHeight));
+      focus=focus.map((v,j)=>v+(-dx*right[j]+dy*up[j])*scale);
+    } else { azimuth-=dx*.008; elevation+=dy*.008; }
+    draw();
+  };
+  canvas.onlostpointercapture = () => { drag = null; };
+  function zoom(factor) {radius=Math.max(1e-6,Math.min(Math.max(1,meta.fullRadius)*20, radius*factor)); draw();}
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    zoom(Math.exp(Math.max(-2, Math.min(2, e.deltaY*(e.deltaMode===1 ? .04 : .0015)))));
+  },{passive:false});
+  canvas.onkeydown = e => {
+    switch (e.key) {
+      case "ArrowLeft": azimuth-=.12; break;
+      case "ArrowRight": azimuth+=.12; break;
+      case "ArrowUp": elevation+=.12; break;
+      case "ArrowDown": elevation-=.12; break;
+      case "+": case "=": zoom(.85); break;
+      case "-": zoom(1.18); break;
+      case "Home": fit(); break;
+      default: return;
+    }
+    e.preventDefault(); draw();
+  };
+  plane.oninput = update; plane.onchange = () => { if (plane.value !== "") fit(); };
+  unknown.onchange = update; size.oninput = draw; byId("fit").onclick = fit;
+  new ResizeObserver(draw).observe(canvas);
+  update();
+}
+try { start(); } catch (err) { byId("status").textContent = "Unable to render the point cloud. " + err.message; }
+</script>
+</body>
+</html>

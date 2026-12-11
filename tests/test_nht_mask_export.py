@@ -16,6 +16,19 @@ import prepare_nht_plane_evidence as evidence
 
 
 class TestMaskExport(unittest.TestCase):
+    def test_cli_sends_published_prompt_sets_in_order(self):
+        common = ["export", "--source", "scene", "--output", "cache", "--backend", "sam3"]
+        published = ["wall", "floor", "door", "screen", "window", "ceiling", "table"]
+        for extra, expected in [
+                ([], published),
+                (["--prompt-set", "planargs"], published),
+                (["--prompt-set", "mushroom"], published + ["blackboard", "sofa"]),
+                (["--prompt-set", "layout"], ["wall", "floor", "ceiling"]),
+                (["--prompt", "tabletop", "--prompt", "drawer front"], ["tabletop", "drawer front"])]:
+            with self.subTest(extra=extra), patch.object(sys, "argv", common + extra), patch.object(evidence, "export") as run:
+                evidence.main()
+                self.assertEqual(run.call_args.kwargs["prompts"], expected)
+
     def test_prompt_scores_and_overlaps_keep_distinct_instances(self):
         full = torch.ones(2, 4, dtype=torch.bool)
         left, right = full.clone(), full.clone()
@@ -60,6 +73,16 @@ class TestMaskExport(unittest.TestCase):
                      "segment_scores": np.array([0, .9], np.float32)}
             with (patch.object(evidence, "select_inputs", return_value=([(name, image_path, np.eye(3))], "digest")),
                   patch.object(evidence, "load_sam3_backend", return_value=lambda *_: frame) as load):
+                # A cache made by the original exporter remains usable with its three prompts.
+                old = base / "layout"
+                evidence.export(scene, old, "sam3", "facebook/sam3", 1, 1024, None, "cpu",
+                                prompts=["wall", "floor", "ceiling"])
+                evidence.export(scene, old, "sam3", "facebook/sam3", 1, 1024, None, "cpu",
+                                prompts=evidence.PROMPT_SETS["layout"])
+                with self.assertRaisesRegex(ValueError, "Different inputs or settings"):
+                    evidence.export(scene, old, "sam3", "facebook/sam3", 1, 1024, None, "cpu")
+                load.assert_called_once()
+                load.reset_mock()
                 for _ in range(2):
                     evidence.export(scene, out, "sam3", "facebook/sam3", 1, 1024, None, "cpu")
                 load.assert_called_once()
@@ -67,7 +90,7 @@ class TestMaskExport(unittest.TestCase):
                     evidence.export(scene, out, "sam3", "facebook/sam3", 1, 1024, None, "cpu", prompts=["table"])
             manifest = json.loads((out / "manifest.json").read_text())
             self.assertNotIn("depth_convention", manifest)
-            self.assertEqual(manifest["prompts"], list(evidence.LAYOUT_PROMPTS))
+            self.assertEqual(manifest["prompts"], list(evidence.PLANARGS_PROMPTS))
             with np.load(out / (name + ".npz")) as result:
                 np.testing.assert_array_equal(result["segments"], labels)
             for backend in ("sam3", "pixelwise-planarity"):

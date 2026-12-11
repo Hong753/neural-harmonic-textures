@@ -91,7 +91,7 @@ def _load_preview(path):
     from nht_lidar_init import _vertex_header
 
     with path.open('rb') as stream:
-        fmt, count, dtype = _vertex_header(stream)
+        fmt, count, dtype = _vertex_header(stream, min_vertices=0)
         fields = {'x', 'y', 'z', 'red', 'green', 'blue', 'plane_id', 'confidence'}
         if fmt != 'binary_little_endian' or count > 400000 or not fields.issubset(dtype.names):
             raise ValueError(f'Expected the NHT sampled plane_preview.ply under {path.parent}')

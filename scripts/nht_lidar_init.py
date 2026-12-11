@@ -16,7 +16,7 @@ _PLY_TYPES = {
 _CHUNK_SIZE = 65_536
 
 
-def _vertex_header(stream):
+def _vertex_header(stream, *, min_vertices=4):
     if stream.readline().strip() != b"ply":
         raise ValueError("LiDAR input must be a PLY file")
     fmt = None
@@ -57,8 +57,8 @@ def _vertex_header(stream):
     byte_orders = {"ascii": "=", "binary_little_endian": "<", "binary_big_endian": ">"}
     if fmt not in byte_orders:
         raise ValueError(f"Unsupported LiDAR PLY format {fmt}")
-    if total is None or total < 4:
-        raise ValueError("LiDAR PLY must contain at least four vertices for KNN")
+    if total is None or total < min_vertices:
+        raise ValueError(f"LiDAR PLY must declare a vertex element with at least {min_vertices} vertices")
     dtype = np.dtype([(name, byte_orders[fmt] + number) for name, number in fields])
     if not set("xyz") <= set(dtype.names or ()):
         raise ValueError("LiDAR PLY vertex properties must include x, y and z")

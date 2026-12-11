@@ -24,8 +24,14 @@ channel or the integer `plane_id` property when viewing the PLY.
 
 ### Discover missing planes from RGB and LiDAR
 
-For an office, `wall`, `floor`, and `ceiling` are the default SAM 3 text
-prompts. Each image contributes view-local mask proposals. The discovery
+The default SAM 3 prompts are `wall`, `floor`, `door`, `screen`, `window`,
+`ceiling`, and `table`. These are the seven categories used by PlanarGS on
+Replica and ScanNet++. Its MuSHRoom experiment added `blackboard` and `sofa`.
+SAM 3 processes each noun phrase separately. [Paper, §4](https://arxiv.org/html/2510.23930v1#S4)
+
+Set `PLANE_PROMPT_SET=mushroom` for all nine, or `PLANE_PROMPT_SET=layout`
+for the earlier wall/floor/ceiling experiment. The standalone exporter
+also accepts repeated `--prompt` options for custom surfaces. Each image contributes view-local mask proposals. The discovery
 stage fits planes to visible measured LiDAR inside these masks, checks
 agreement in overlapping 3D support across distinct training camera
 positions, and labels native rows within supported patches. A wall mask
@@ -39,7 +45,7 @@ source /opt/anaconda3/etc/profile.d/conda.sh &&
 conda activate nht-a100 &&
 cd ~/neural-harmonic-textures &&
 git pull --ff-only &&
-SOURCE=/data/colmap_scenes/orange_office VIEWS=96 \
+SOURCE=/data/colmap_scenes/orange_office VIEWS=96 WITH_PIXELWISE=1 \
   bash scripts/prepare_office_planes.sh 4
 ```
 
@@ -48,13 +54,46 @@ for the same 96 training images. It uses `/data/checkpoints/sam3.pt` when
 present. Supply `SAM3_CHECKPOINT` to choose another local checkpoint.
 Without a local checkpoint, the SAM 3 exporter needs Hugging Face access
 to the official weights. `MOGE_CHECKPOINT` can point to local MoGe-3
-weights. Set `WITH_PIXELWISE=1` in the same command to add class-agnostic
-plane masks for surfaces beyond the three layout prompts. Each backend
-writes its own per-image maps and manifest under
-`/data/nht_cache/orange_office/layout_96/`. The SAM 3 overlays are in
-`layout_96/sam3/previews/`. Six training photos alongside the projected
-3D labels are in `layout_96/projections/`. The fitted 3D segmentation, colored PLY, assignment counts
-and rejection diagnostics are under `layout_96/prior/`.
+weights. `WITH_PIXELWISE=1` adds geometric plane masks for surfaces such
+as a desk's front panel that may receive no text-prompt mask. The output
+directory defaults to `/data/nht_cache/orange_office/planargs_96`. The
+launcher can reuse compatible MoGe and PixelwisePlanarity exports from
+the earlier `layout_96` run. `MOGE_CACHE` and `PIXELWISE_CACHE` select
+explicit geometry cache paths.
+
+### View individual prompts and accepted geometry
+
+The preparation command builds a browser gallery under `review/` after
+the SAM 3 export and updates it after the LiDAR fit. Serve that directory
+on the A100 in a separate terminal. Once the server is running, open its
+address and port 8096 in your browser.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+python -m http.server 8096 --bind 0.0.0.0 \
+  --directory /data/nht_cache/orange_office/planargs_96/review
+```
+
+Select `table` and filter to matching views to inspect desks. Compare the
+photograph and SAM 3 mask against the class-agnostic PixelwisePlanarity
+overlay and the fitted LiDAR planes projected into the same camera.
+The SAM 3 colors identify text prompts. The projected and 3D colors
+identify geometric plane IDs. One table mask can cover several planes.
+Gray 3D samples have weak or unknown support. The cloud viewer supports
+rotation and zoom. The PLY is in `prior/plane_preview.ply`.
+
+For an existing export, generate a gallery directly from its recorded
+prompts. This needs no model inference or retraining.
+
+```bash
+python scripts/build_plane_review.py --cache /data/nht_cache/orange_office/layout_96
+```
+
+Add `--pixelwise /path/to/pixelwise` for a cache held outside the export
+directory. Run the server command with the matching `review/` directory
+to browse the old results. Only newly computed masks can add categories
+absent from an old export.
 
 To reuse existing model exports instead, run the following in `nht-a100`.
 Each evidence cache must correspond to the same calibrated source scene.
@@ -75,8 +114,8 @@ source /opt/anaconda3/etc/profile.d/conda.sh &&
 conda activate nht-a100 &&
 cd ~/neural-harmonic-textures &&
 SOURCE=/data/colmap_scenes/orange_office \
-PLANE_PRIOR_DIR=/data/nht_cache/orange_office/layout_96/prior \
-RESULT_DIR=/data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/planar_layout \
+PLANE_PRIOR_DIR=/data/nht_cache/orange_office/planargs_96/prior \
+RESULT_DIR=/data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/planar_planargs \
 bash scripts/train_a100_orange4f.sh planar 4
 ```
 
