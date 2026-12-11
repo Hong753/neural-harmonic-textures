@@ -38,12 +38,19 @@ if [[ "$arm" == planar-moge ]]; then
     export PLANE_PRIOR_DIR="${PLANE_PRIOR_DIR:-$prior_root/prior}"
 fi
 out="${OUTPUT_ROOT:-/data/3dgs_outputs/$scene_name/3dgs_finetuning/a100_nht_native120k}"
-export RESULT_DIR="${RESULT_DIR:-$out/$arm}"
+export MAX_STEPS=120000 STOP_STEP="${STOP_STEP:-120000}"
+if [[ ! "$STOP_STEP" =~ ^[1-9][0-9]{0,5}$ ]] || (( STOP_STEP > MAX_STEPS )); then
+    echo "STOP_STEP must be an integer between 1 and $MAX_STEPS." >&2
+    exit 2
+fi
+run_name="$arm"
+if (( STOP_STEP < MAX_STEPS )); then run_name="${arm}_probe${STOP_STEP}"; fi
+export RESULT_DIR="${RESULT_DIR:-$out/$run_name}"
 unset LIDAR_PLY INIT_CAP CAP_MAX
 export COLMAP_LIDAR=1 UNCAPPED=1
 export FEATURE_ADAM=gpu SCENE_PROFILE=large50
 export DATA_FACTOR=1 TRAIN_VIEWS=0 EVAL_VIEWS=16
-export MAX_STEPS=120000 STOP_STEP=120000 COLOR_REFINE_STEPS=12000
+export COLOR_REFINE_STEPS=12000
 export WARMUP_STEPS=7000 RAMP_STEPS=2000 REFINE_EVERY=2000 REFINE_STOP=80000
-echo "GPU $GPU | $arm | all native LiDAR rows | $MAX_STEPS updates | $RESULT_DIR"
+echo "GPU $GPU | $arm | all native LiDAR rows | $STOP_STEP of $MAX_STEPS updates | $RESULT_DIR"
 exec bash "$root/scripts/probe_local_training.sh" no-opacity-reg
