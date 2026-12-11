@@ -164,3 +164,26 @@ when the address in the SSH session differs from the browser address.
 To compare fixed centers at identical novel poses, replace `--continuous-root ROOT`
 with `--run ROOT/fixed --path random` and select the same update with
 `--update`. Keep the same seed and frame count.
+
+### Render novel views across the capture
+
+`--path coverage` follows the registered camera tracks with smooth, seeded
+changes to camera position and viewing direction. It samples along the distance
+traveled and the camera rotation, and cuts when there is a gap in the capture.
+The default 1,800 frames play for one minute at 30 fps. Increase
+`--random-frames` for a slower traversal at the same frame rate.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+SCENE=orange_office &&
+CUDA_VISIBLE_DEVICES=4 python scripts/render_a100_trajectories.py \
+  --continuous-root "/data/3dgs_outputs/$SCENE/3dgs_finetuning/a100_nht_native120k" \
+  --path coverage --seed 42 --serve-port 8093
+```
+
+Set `SCENE=orange4f` for the other capture. Both runs save the first
+post-warmup checkpoint at 30k. The exporter writes `coverage_rgb.mp4` and
+`coverage_alpha.mp4` for the same poses and prints their browser links.

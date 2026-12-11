@@ -1,4 +1,4 @@
-"""Render Orange4F at recorded and seeded novel cameras from a saved NHT checkpoint."""
+"""Render recorded and seeded novel camera trajectories from a saved NHT checkpoint."""
 
 import argparse
 from contextlib import contextmanager
@@ -19,7 +19,19 @@ from tqdm import tqdm
 
 from diagnose_local_run import load_config
 from nht_camera_path import random_camera_path
+from nht_coverage_path import coverage_camera_path
 from nht_trajectory_dataset import load_recorded_cameras
+
+
+def video_names(mode):
+    if mode == "coverage":
+        return ("coverage_rgb.mp4", "coverage_alpha.mp4")
+    names = []
+    if mode in ("random", "both"):
+        names.extend(("random_rgb.mp4", "random_alpha.mp4"))
+    if mode in ("recorded", "both"):
+        names.append("recorded_gt_nht.mp4")
+    return tuple(names)
 
 
 def select_checkpoint(run, update):
@@ -103,10 +115,12 @@ def export_videos(renderer, cameras, out, mode, seed, frames, fps):
     def render(pose, index):
         return renderer.render(pose, cameras.Ks[index], width, height)
 
-    rgb_path, alpha_path = out / "random_rgb.mp4", out / "random_alpha.mp4"
-    if mode in ("both", "random") and not (rgb_path.is_file() and alpha_path.is_file()):
-        poses, indices = random_camera_path(cameras.camtoworlds, cameras.camera_ids,
-                                             seed=seed, num_frames=frames)
+    outputs = [out / name for name in video_names(mode)]
+    if mode != "recorded" and not all(path.is_file() for path in outputs[:2]):
+        rgb_path, alpha_path = outputs[:2]
+        make_path = coverage_camera_path if mode == "coverage" else random_camera_path
+        poses, indices = make_path(cameras.camtoworlds, cameras.camera_ids,
+                                   seed=seed, num_frames=frames)
         with video_writer(rgb_path, (width, height), fps) as rgb_video, \
              video_writer(alpha_path, (width, height), fps, grayscale=True) as alpha_video:
             for pose, index in tqdm(zip(poses, indices), total=len(poses), desc="Novel views"):
@@ -133,13 +147,16 @@ def main():
     source.add_argument("--continuous-root", type=Path,
                         help="Choose the furthest post-warmup checkpoint across continuous runs under this directory")
     ap.add_argument("--update", type=int, help="One-based saved update (default: latest complete)")
-    ap.add_argument("--path", choices=["both", "recorded", "random"], default="both")
+    ap.add_argument("--path", choices=["both", "recorded", "random", "coverage"], default="both",
+                    help="both = recorded and short random paths; coverage = novel views across the capture")
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--random-frames", type=int, default=240)
+    ap.add_argument("--random-frames", type=int, help="Novel frames (default: 1800 for coverage, 240 otherwise)")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--serve-port", type=int, help="After export, serve the videos on 0.0.0.0")
     ap.add_argument("--public-host", help="Server address to print for the video links")
     args = ap.parse_args()
+    if args.random_frames is None:
+        args.random_frames = 1800 if args.path == "coverage" else 240
     if args.random_frames < 1 or args.fps < 1 or args.seed < 0:
         ap.error("Frame count and fps must be positive and seed must be nonnegative")
     if args.serve_port is not None and not 1 <= args.serve_port <= 65535:
@@ -155,11 +172,7 @@ def main():
     out = run / "trajectory_videos" / f"update{update}_seed{args.seed}_frames{args.random_frames}_fps{args.fps}"
     out.mkdir(parents=True, exist_ok=True)
     print(f"Checkpoint: {ckpt}\nVideos: {out}", flush=True)
-    required = []
-    if args.path != "recorded":
-        required.extend(("random_rgb.mp4", "random_alpha.mp4"))
-    if args.path != "random":
-        required.append("recorded_gt_nht.mp4")
+    required = video_names(args.path)
     if not all((out / name).is_file() for name in required):
         from nht_checkpoint_renderer import CheckpointRenderer
         cameras = load_recorded_cameras(run)
