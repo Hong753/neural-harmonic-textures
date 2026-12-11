@@ -231,8 +231,8 @@ def main():
     if lidar is not None and not lidar.is_file():
         ap.error(f"Aligned LiDAR PLY does not exist: {lidar}")
     source = args.source.expanduser().resolve()
-    cache = (args.data_cache or Path("/data/nht_cache") / source.name /
-             f"factor{args.data_factor}").expanduser().resolve()
+    cache = (args.data_cache or Path("/data/3dgs_outputs") / args.source.name / "3dgs_finetuning" /
+             f"nht_data_factor{args.data_factor}").expanduser().resolve()
     subset_suffix = f"_views{args.train_views}" if args.train_views else ""
     if init_cap != cap_max:
         subset_suffix += f"_init{init_cap}"
@@ -502,7 +502,7 @@ def main():
         from nht_moge_training import MoGeSupervision, resolve_moge_cache
 
         moge_cache = resolve_moge_cache(args.moge_cache, prior.get("evidence_provenance", []))
-        targets = MoGeTargets(runner.parser, selected_images, moge_cache, max_side=args.moge_max_side)
+        targets = MoGeTargets(runner.parser, selected_images, moge_cache, max_side=args.moge_max_side, work_dir=result)
         moge = MoGeSupervision(targets, directory=result, near_plane=cfg.near_plane, far_plane=cfg.far_plane,
                                geometry_stop=cfg.max_steps - cfg.color_refine_steps, every=args.moge_every,
                                depth_weight=args.moge_depth_weight, normal_weight=args.moge_normal_weight)

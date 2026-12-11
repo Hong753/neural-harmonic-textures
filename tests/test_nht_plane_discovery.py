@@ -6,14 +6,58 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from nht_plane_discovery import discover_from_images
+from nht_plane_image_evidence import _visible, refine_with_images
 
 
 class TestPlaneDiscovery(unittest.TestCase):
+    def test_full_view_policy_visits_every_camera_in_both_passes(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            names = [f"{i:04d}.jpg" for i in range(160)]
+            ids = [i for i in range(len(names)) if i % 8]
+            poses = np.repeat(np.eye(4)[None], len(names), axis=0)
+            poses[::2, 0, 3] = .15
+            axis = np.linspace(-.4, .4, 15)
+            x, y = np.meshgrid(axis, axis)
+            xyz = np.column_stack((x.ravel(), y.ravel(), np.ones(x.size))).astype(np.float32)
+            parser = SimpleNamespace(data_dir=root, test_every=8, image_names=names, camtoworlds=poses,
+                                     camera_ids=[1] * len(names), params_dict={1: []}, imsize_dict={1: (48, 48)},
+                                     Ks_dict={1: np.array([[40, 0, 24], [0, 40, 24], [0, 0, 1]])}, points=xyz)
+            prior = dict(labels=np.zeros(len(xyz), np.int32), confidence=np.ones(len(xyz), np.float16),
+                         planes=np.array([[0., 0., 1., -1.]], np.float32), tolerance=.015, voxel_size=.006)
+            caches = []
+            depth = np.ones((48, 48), dtype=np.float32)
+            normal = np.zeros((48, 48, 3), dtype=np.float32)
+            normal[:, :, 2] = 1
+            for backend in ("pixelwise-planarity", "moge3"):
+                cache = root / backend
+                cache.mkdir()
+                caches.append(cache)
+                (cache / "manifest.json").write_text(json.dumps(dict(version=1, backend=backend,
+                        test_every=8, images=[names[i] for i in ids], source_scene=work, camera_convention="opencv")))
+                sample_file = cache / (names[ids[0]] + ".npz")
+                maps = dict(depth=depth, normal=normal)
+                if backend == "pixelwise-planarity":
+                    maps["segments"] = np.zeros(depth.shape, np.int32)
+                np.savez(sample_file, **maps)
+                for i in ids[1:]:
+                    (cache / (names[i] + ".npz")).hardlink_to(sample_file)
+
+            for full, expected_masks, expected_geometry in ((True, len(ids), len(ids)), (False, 128, 96)):
+                discovery = discover_from_images(prior, parser, ids, evidence_dir=caches, all_evidence_views=full)
+                self.assertEqual(discovery["image_discovery"]["mask_images_read"], expected_masks)
+                with patch("nht_plane_image_evidence._visible", wraps=_visible) as project:
+                    verified = refine_with_images(prior, parser, ids, evidence_dir=caches, all_evidence_views=full)
+                    self.assertEqual(project.call_count, expected_geometry)
+                self.assertEqual(verified["image_evidence"]["voting_views"], expected_geometry)
+                self.assertEqual(verified["image_evidence"]["camera_stations"], 2)
+
     def scene(self, root, same_station=False):
         # A semantic "wall" mask covers two adjoining surfaces meeting at 39°.
         # Their image IDs deliberately differ across cameras. A third coplanar

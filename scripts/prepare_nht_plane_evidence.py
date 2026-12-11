@@ -1,4 +1,4 @@
-"""Export calibrated monocular evidence on a deterministic subset of NHT training images."""
+"""Export calibrated monocular evidence on all or a selected number of NHT training images."""
 
 import argparse
 import colorsys
@@ -33,6 +33,8 @@ PROMPT_SETS = {
 
 def select_inputs(source, views):
     """Match the trainer's filename order and 1-in-8 held-out split."""
+    if views < 0:
+        raise ValueError("views must be nonnegative (0 selects all training images)")
     model = source / "sparse" / "0"
     if not model.is_dir():
         model = source / "sparse"
@@ -41,7 +43,8 @@ def select_inputs(source, views):
     train = [row for i, row in enumerate(registered) if i % 8 != 0]
     if not train:
         raise ValueError("No registered training cameras after the filename-sorted split")
-    sample = np.linspace(0, len(train) - 1, min(views, len(train)), dtype=int)
+    count = len(train) if views == 0 else min(views, len(train))
+    sample = np.linspace(0, len(train) - 1, count, dtype=int)
     inputs = []
     input_hash = hashlib.sha256()
     for i in sample:
@@ -290,7 +293,7 @@ def main():
     ap.add_argument("--score-threshold", type=float, help="SAM 3 minimum detection confidence (default: 0.5)")
     ap.add_argument("--previews", action="store_true", help="Write RGB overlays to OUTPUT/previews after mask export")
     ap.add_argument("--preview-only", action="store_true", help="Generate overlays from an existing OUTPUT cache")
-    ap.add_argument("--views", type=int, default=64)
+    ap.add_argument("--views", type=int, default=0, help="Number of training images (default: 0 uses all)")
     ap.add_argument("--max-side", type=int, default=1024)
     ap.add_argument("--num-tokens", type=int, help="Default: 2500 for MoGe-3, 1600 for PixelwisePlanarity")
     ap.add_argument("--device", default="cuda")
@@ -315,8 +318,8 @@ def main():
     if any(not p for p in prompts) or len(prompts) != len(set(prompts)):
         ap.error("Supply distinct, nonempty prompts")
     tokens = args.num_tokens if args.num_tokens is not None else (2500 if args.backend == "moge3" else 1600)
-    if min(args.views, args.max_side, tokens) <= 0:
-        ap.error("--views, --max-side and --num-tokens must be positive")
+    if args.views < 0 or min(args.max_side, tokens) <= 0:
+        ap.error("--views must be nonnegative; --max-side and --num-tokens must be positive")
     export(args.source, args.output, args.backend, args.model or MODELS[args.backend],
            args.views, args.max_side, tokens, args.device, prompts=prompts, threshold=threshold, previews=args.previews)
 

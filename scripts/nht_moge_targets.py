@@ -1,8 +1,13 @@
 """Prepare training-camera MoGe-3 targets in the normalized LiDAR coordinate system."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
+import tempfile
+import threading
+import weakref
 
 import numpy as np
 from scipy.ndimage import distance_transform_edt, maximum_filter, minimum_filter
@@ -21,6 +26,39 @@ class MoGeView:
     valid: np.ndarray
     K: np.ndarray
     c2w: np.ndarray
+
+
+class _DiskViews(Mapping):
+    """Index calibrated maps by file offset; only the requested camera needs dense RAM."""
+
+    def __init__(self, directory):
+        # Local to this training run. The OS releases its storage even after a killed process.
+        self._file = tempfile.TemporaryFile(dir=directory)
+        weakref.finalize(self, self._file.close)
+        self._lock = threading.Lock()
+        self._entries = {}
+
+    def __setitem__(self, key, view):
+        with self._lock:
+            offset = self._file.seek(0, os.SEEK_END)
+            for array in (view.depth, view.normal, view.valid):
+                np.save(self._file, array, allow_pickle=False)
+            self._entries[key] = (offset, view.name, view.K, view.c2w)
+
+    def __getitem__(self, key):
+        with self._lock:
+            offset, name, K, c2w = self._entries[key]
+            self._file.seek(offset)
+            depth = np.load(self._file, allow_pickle=False)
+            normal = np.load(self._file, allow_pickle=False)
+            valid = np.load(self._file, allow_pickle=False)
+        return MoGeView(name, depth, normal, valid, K, c2w)
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __len__(self):
+        return len(self._entries)
 
 
 def _read_prediction(file, native_size, export_side, max_side):
@@ -94,9 +132,9 @@ def _calibrate(depth, valid, x, y, z):
 
 
 class MoGeTargets:
-    """CPU targets keyed by parser image index. Only one bounded scan sample is projected per camera."""
+    """LiDAR-calibrated camera targets. Passing a run directory streams them from disk."""
 
-    def __init__(self, parser, training_parser_indices, evidence_dir, *, max_side=384):
+    def __init__(self, parser, training_parser_indices, evidence_dir, *, max_side=384, work_dir=None):
         if max_side < 3:
             raise ValueError("MoGe-3 target max_side must be at least three pixels")
         ids = _train_indices(parser, training_parser_indices)
@@ -126,9 +164,10 @@ class MoGeTargets:
         edges = np.arange(count + 1, dtype=np.int64) * n // count
         sample = edges[:-1] + np.random.default_rng(42).integers(np.diff(edges))
         xyz = np.asarray(parser.points[sample], dtype=np.float32)
-        self.views = {}
+        self.views = _DiskViews(work_dir) if work_dir is not None else {}
         self._stats = dict(cache=str(root), backend=spec["backend"], model=spec["model"],
                            max_side=max_side, sampled_lidar_rows=count, selected_views=len(selected),
+                           target_storage="run_directory_temporary_file" if work_dir is not None else "memory",
                            inputs_sha256=digest, per_view={})
         for i in tqdm(selected, desc="Calibrating MoGe-3 to LiDAR", unit="view"):
             name, cid = parser.image_names[i], parser.camera_ids[i]

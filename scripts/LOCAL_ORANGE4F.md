@@ -213,7 +213,7 @@ Existing outputs are never overwritten. `SOURCE`, `DATA_FACTOR`, `CAP_MAX`,
 
 The launcher validates the raw scene's `images/` and COLMAP model files
 before GPU initialization or run-directory creation. For factor 2 it builds
-or validates lossless resized inputs in `/data/nht_cache/orange4f/factor2`.
+or validates lossless resized inputs in `/data/3dgs_outputs/orange4f/3dgs_finetuning/nht_data_factor2`.
 The COLMAP link in this cache points directly to the raw scene; the image
 cache is a derived input and is independent of all previous training outputs.
 Missing cache files/links are regenerated from the raw source. A missing raw

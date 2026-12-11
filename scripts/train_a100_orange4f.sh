@@ -35,7 +35,9 @@ export SOURCE="${SOURCE:-/data/colmap_scenes/orange4f}"
 scene_name="$(basename "$SOURCE")"
 out="${OUTPUT_ROOT:-/data/3dgs_outputs/$scene_name/3dgs_finetuning/a100_nht_native120k}"
 if [[ "$arm" == planar-moge ]]; then
-    prior_root="${PLANE_CACHE:-$out/priors/${PLANE_PROMPT_SET:-planargs}_${VIEWS:-96}}"
+    view_tag="${VIEWS:-0}"
+    if [[ "$view_tag" == 0 ]]; then view_tag=all; fi
+    prior_root="${PLANE_CACHE:-$out/priors/${PLANE_PROMPT_SET:-planargs}_${view_tag}}"
     export PLANE_PRIOR_DIR="${PLANE_PRIOR_DIR:-$prior_root/prior}"
 fi
 export MAX_STEPS=120000 STOP_STEP="${STOP_STEP:-120000}"

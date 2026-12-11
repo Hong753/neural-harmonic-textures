@@ -87,13 +87,15 @@ class TestPrecomputedPlanarPrior(unittest.TestCase):
         geometry = self.cache("moge3", {"depth": np.ones((2, 2)), "normal": np.ones((2, 2, 3))})
         stages = []
 
-        def discover(prior, parser, ids, *, evidence_dir):
+        def discover(prior, parser, ids, *, evidence_dir, all_evidence_views):
             self.assertEqual(evidence_dir, [masks, geometry])
+            self.assertTrue(all_evidence_views)
             stages.append("discover")
             return {**prior, "image_discovery": {"added": 3}}
 
-        def verify(prior, parser, ids, *, evidence_dir):
+        def verify(prior, parser, ids, *, evidence_dir, all_evidence_views):
             self.assertEqual(evidence_dir, [geometry])
+            self.assertTrue(all_evidence_views)
             self.assertEqual(prior["image_discovery"]["added"], 3)
             stages.append("verify")
             return {**prior, "image_evidence": {"voting_views": 2}}
@@ -101,7 +103,7 @@ class TestPrecomputedPlanarPrior(unittest.TestCase):
         module = SimpleNamespace(discover_from_images=discover)
         with patch.dict(sys.modules, {"nht_plane_discovery": module}), patch(
                 "nht_planar_precompute.refine_with_images", side_effect=verify):
-            self.make(discover=True, evidence_dirs=[masks, geometry])
+            self.make(discover=True, evidence_dirs=[masks, geometry], all_evidence_views=True)
         self.assertEqual(stages, ["discover", "verify"])
         prior = self.load()
         self.assertEqual(prior["image_evidence"]["voting_views"], 2)
@@ -111,14 +113,16 @@ class TestPrecomputedPlanarPrior(unittest.TestCase):
         masks.rename(moved)
         masks.symlink_to(moved, target_is_directory=True)
         with patch("nht_planar_precompute.build_prior", side_effect=AssertionError("should reuse the fit")):
+            self.make(reuse=True, discover=True, evidence_dirs=[moved, geometry], all_evidence_views=True)
+        with self.assertRaisesRegex(ValueError, "evidence view selection"):
             self.make(reuse=True, discover=True, evidence_dirs=[moved, geometry])
         with self.assertRaisesRegex(ValueError, "plane discovery setting"):
             self.make(reuse=True, discover=False, evidence_dirs=[moved, geometry])
         with self.assertRaisesRegex(ValueError, "different evidence"):
-            self.make(reuse=True, discover=True, evidence_dirs=[moved])
+            self.make(reuse=True, discover=True, evidence_dirs=[moved], all_evidence_views=True)
         np.savez(moved / "1.jpg.npz", segments=np.zeros((2, 2), np.int32))
         with self.assertRaisesRegex(ValueError, "different evidence"):
-            self.make(reuse=True, discover=True, evidence_dirs=[moved, geometry])
+            self.make(reuse=True, discover=True, evidence_dirs=[moved, geometry], all_evidence_views=True)
         (Path(self.parser.data_dir) / "images" / "1.jpg").write_bytes(b"new RGB")
         with self.assertRaisesRegex(ValueError, "Training images"):
             self.load()
@@ -132,6 +136,13 @@ class TestPrecomputedPlanarPrior(unittest.TestCase):
         masks = self.cache("sam3", {"segments": np.ones((2, 2), np.int32)})
         with self.assertRaisesRegex(ValueError, "masks-only"):
             self.make(evidence_dirs=[masks])
+        self.assertFalse(self.out.exists())
+        manifest = masks / "manifest.json"
+        spec = json.loads(manifest.read_text())
+        spec["images"].pop()
+        manifest.write_text(json.dumps(spec))
+        with self.assertRaisesRegex(ValueError, "all 2 training images; found 1"):
+            self.make(discover=True, evidence_dirs=[masks], all_evidence_views=True)
         self.assertFalse(self.out.exists())
 
 

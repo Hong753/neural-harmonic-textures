@@ -19,7 +19,12 @@ if [[ ! "$train_views" =~ ^[0-9]+$ ]]; then
 fi
 export CUDA_VISIBLE_DEVICES="${GPU:-0}"
 export PYTHONUNBUFFERED=1
-log_dir="$(mktemp -d -t nht-probe.XXXXXXXX)"
+if [[ -n "${NHT_LOG_ROOT:-}" ]]; then
+    mkdir -p "$NHT_LOG_ROOT"
+    log_dir="$(mktemp -d -- "$NHT_LOG_ROOT/live-log.XXXXXXXX")"
+else
+    log_dir="$(mktemp -d -t nht-probe.XXXXXXXX)"
+fi
 log_file="$log_dir/training.log"
 echo "Live training log: $log_file"
 export NHT_PROBE_RESULT_FILE="$log_dir/result-path"

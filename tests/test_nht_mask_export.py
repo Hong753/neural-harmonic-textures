@@ -16,6 +16,28 @@ import prepare_nht_plane_evidence as evidence
 
 
 class TestMaskExport(unittest.TestCase):
+    def test_all_training_views_keep_filename_split_and_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scene = Path(tmp)
+            (scene / "images").mkdir()
+            names = [f"{i:02d}.png" for i in range(19)]
+            train = [name for i, name in enumerate(names) if i % 8]
+            for name in train:
+                Image.new("RGB", (4, 3)).save(scene / "images" / name)
+            cameras = {1: (np.eye(3), (4, 3))}
+            rows = [(name, 1, np.eye(4)) for name in names]
+            with (patch.object(evidence, "_cameras", return_value=cameras),
+                  patch.object(evidence, "_registered_images", return_value=rows)):
+                full, digest = evidence.select_inputs(scene, 0)
+                explicit, previous_digest = evidence.select_inputs(scene, len(train))
+                subset, _ = evidence.select_inputs(scene, 3)
+                with self.assertRaisesRegex(ValueError, "nonnegative"):
+                    evidence.select_inputs(scene, -1)
+            self.assertEqual([name for name, _, _ in full], train)
+            self.assertEqual([name for name, _, _ in explicit], train)
+            self.assertEqual(digest, previous_digest)
+            self.assertEqual([name for name, _, _ in subset], [train[0], train[7], train[-1]])
+
     def test_cli_sends_published_prompt_sets_in_order(self):
         common = ["export", "--source", "scene", "--output", "cache", "--backend", "sam3"]
         published = ["wall", "floor", "door", "screen", "window", "ceiling", "table"]
@@ -28,6 +50,7 @@ class TestMaskExport(unittest.TestCase):
             with self.subTest(extra=extra), patch.object(sys, "argv", common + extra), patch.object(evidence, "export") as run:
                 evidence.main()
                 self.assertEqual(run.call_args.kwargs["prompts"], expected)
+                self.assertEqual(run.call_args.args[4], 0)
 
     def test_prompt_scores_and_overlaps_keep_distinct_instances(self):
         full = torch.ones(2, 4, dtype=torch.bool)

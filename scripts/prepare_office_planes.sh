@@ -10,8 +10,17 @@ case "$stage" in all|masks|geometry) ;; *) echo "$usage" >&2; exit 2 ;; esac
 if [[ -n "${1:-}" ]]; then export CUDA_VISIBLE_DEVICES="$1"; fi
 
 scene="${SOURCE:-/data/colmap_scenes/orange_office}"
-views="${VIEWS:-96}"
-if ! [[ "$views" =~ ^[1-9][0-9]*$ ]]; then echo 'VIEWS must be a positive integer.' >&2; exit 2; fi
+views="${VIEWS:-0}"
+if ! [[ "$views" =~ ^(0|[1-9][0-9]*)$ ]]; then echo 'VIEWS must be a nonnegative integer (0 uses all training cameras).' >&2; exit 2; fi
+view_tag="$views"
+fit_args=()
+previews=(--previews)
+if [[ "$views" == 0 ]]; then
+    view_tag=all
+    fit_args+=(--all-evidence-views)
+    # The all-camera gallery draws both mask overlays directly from the exported maps.
+    previews=()
+fi
 prompt_set="${PLANE_PROMPT_SET:-planargs}"
 case "$prompt_set" in
     planargs|mushroom|layout) ;;
@@ -19,13 +28,13 @@ case "$prompt_set" in
 esac
 out="${OUTPUT_ROOT:-/data/3dgs_outputs/$(basename "$scene")/3dgs_finetuning/a100_nht_native120k}"
 cache_root="$out/priors"
-cache="${PLANE_CACHE:-$cache_root/${prompt_set}_${views}}"
+cache="${PLANE_CACHE:-$cache_root/${prompt_set}_${view_tag}}"
 echo "Prior exports and gallery: $cache"
 # Geometry predictions do not depend on text prompts. The exporter rechecks
 # the input fingerprint and model settings before reusing any cached frame.
 geometry_root="$cache"
 if [[ ! -v PLANE_CACHE && "$prompt_set" != layout ]]; then
-    geometry_root="$cache_root/layout_${views}"
+    geometry_root="$cache_root/layout_${view_tag}"
 fi
 moge_cache="${MOGE_CACHE:-$cache/moge3}"
 px_cache="${PIXELWISE_CACHE:-$cache/pixelwise}"
@@ -60,15 +69,17 @@ review_args=(--cache "$cache")
 if [[ "$stage" != geometry ]]; then
     setup_model sam3 sam3.model.sam3_image_processor
     python scripts/prepare_nht_plane_evidence.py --backend sam3 --prompt-set "$prompt_set" "${sam_args[@]}" "${shared[@]}" \
-        --output "$cache/sam3" --previews
-    nht_conda_activate nht-a100
-    python scripts/build_plane_review.py "${review_args[@]}"
+        --output "$cache/sam3" "${previews[@]}"
+    if [[ "$views" != 0 ]]; then
+        nht_conda_activate nht-a100
+        python scripts/build_plane_review.py "${review_args[@]}"
+    fi
 fi
 
 if [[ "$stage" == masks || ( "$stage" == all && "${WITH_PIXELWISE:-0}" == 1 ) ]]; then
     setup_model pixelwise pxwplanar.inference.planarity.moge_inference
     python scripts/prepare_nht_plane_evidence.py --backend pixelwise-planarity "${shared[@]}" \
-        --output "$px_cache" --previews
+        --output "$px_cache" "${previews[@]}"
 fi
 if [[ "$stage" == masks ]]; then
     nht_conda_activate nht-a100
@@ -97,6 +108,6 @@ if [[ "$stage" == geometry || "${WITH_PIXELWISE:-0}" == 1 ]]; then
 fi
 
 nht_conda_activate nht-a100
-python scripts/nht_planar_precompute.py --source "$scene" --output "$prior" --discover "${reuse[@]}" "${evidence[@]}"
+python scripts/nht_planar_precompute.py --source "$scene" --output "$prior" --discover "${fit_args[@]}" "${reuse[@]}" "${evidence[@]}"
 python scripts/inspect_nht_planes.py --run "$prior" --source "$scene" --output "$cache/projections" --views 6
 python scripts/build_plane_review.py "${review_args[@]}"

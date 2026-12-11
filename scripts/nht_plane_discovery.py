@@ -9,7 +9,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from tqdm import tqdm
 
-from nht_plane_image_evidence import _load_caches, _visible
+from nht_plane_image_evidence import _camera_stations, _evidence_views, _load_caches, _visible
 
 
 _KEY = np.dtype([("x", "i8"), ("y", "i8"), ("z", "i8")])
@@ -121,8 +121,8 @@ def _measure_stations(parser, stations, caches, xyz, cells, centers, tol, width,
     first_camera = np.full(len(centers), -1, dtype=np.int32)
     camera_centers = parser.camtoworlds[:, :3, 3]
     rng = np.random.default_rng(426)
-    for _, members in tqdm(stations, desc="Lifting training-view plane masks", unit="station",
-                           disable=len(stations) < 8):
+    for members in tqdm(stations, desc="Lifting training-view plane masks", unit="station",
+                        disable=len(stations) < 8):
         vote = np.zeros_like(ref)
         source_camera = np.full(len(centers), -1, dtype=np.int32)
         seen = np.zeros(len(centers), bool)
@@ -136,7 +136,7 @@ def _measure_stations(parser, stations, caches, xyz, cells, centers, tol, width,
                 if name not in names:
                     continue
                 with np.load(root / (name + ".npz"), allow_pickle=False) as data:
-                    if "segments" not in data:
+                    if "segments" not in data.files:
                         continue
                     seg = data["segments"]
                 if seg.ndim != 2 or not seg.size or seg.dtype.kind not in "iu":
@@ -193,20 +193,15 @@ def _existing_overlaps(group_for_cell, cell_ids, sample_labels):
     return result
 
 
-def discover_from_images(prior, parser, training_parser_indices, *, evidence_dir):
+def discover_from_images(prior, parser, training_parser_indices, *, evidence_dir, all_evidence_views=False):
     """Assign new local plane supports to previously unknown *measured* rows."""
     caches = _load_caches(evidence_dir, parser)
     # Pure geometry caches still participate in the separate cross-view verifier.
     manifests = {r: json.loads((r / "manifest.json").read_text()) for r in caches}
     caches = {r: caches[r] for r in sorted(caches, key=lambda r: manifests[r].get("backend") != "sam3")
               if manifests[r].get("backend") != "moge3"}
-    ids = np.unique(np.asarray(training_parser_indices, dtype=np.int64))
-    if np.any((ids < 0) | (ids >= len(parser.image_names))) or np.any(ids % parser.test_every == 0):
-        raise ValueError("Plane discovery requires the actual training split's parser indices")
-    selected = [i for i in ids if any(parser.image_names[i] in names for names in caches.values())]
-    if not selected:
-        raise ValueError("Image plane discovery needs segmentation maps from selected training images")
-    selected = np.asarray(selected)[np.linspace(0, len(selected) - 1, min(len(selected), 128), dtype=int)]
+    selected = _evidence_views(parser, training_parser_indices, caches,
+                               view_limit=None if all_evidence_views else 128)
     points, tol, voxel = parser.points, float(prior["tolerance"]), float(prior["voxel_size"])
     labels, weights = prior["labels"], prior["confidence"]
     old_planes = np.asarray(prior["planes"])
@@ -226,15 +221,7 @@ def discover_from_images(prior, parser, training_parser_indices, *, evidence_dir
     cells = cells.ravel()
     grid = keys.view(np.int64).reshape(-1, 3)
     centers = origin + (grid + .5) * width
-    stations = []
-    for i in selected:
-        pos = parser.camtoworlds[i, :3, 3]
-        for anchor, members in stations:
-            if np.linalg.norm(pos - anchor) < width:
-                members.append(i)
-                break
-        else:
-            stations.append((pos, [i]))
+    stations = _camera_stations(parser, selected, width)
     stats.update(camera_stations=len(stations), cell_width=width, sampled_lidar_rows=count)
     if len(stations) < 2:
         return result

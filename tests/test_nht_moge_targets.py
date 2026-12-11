@@ -7,6 +7,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import weakref
 
 import numpy as np
 from PIL import Image
@@ -107,6 +108,25 @@ class TestMoGeTargets(unittest.TestCase):
         self.parser.Ks_dict[1][0, 0] += 1
         with self.assertRaisesRegex(ValueError, "calibration"):
             self.load()
+
+    def test_run_directory_targets_preserve_every_accepted_view_and_release_dense_arrays(self):
+        self.write_maps(self.names[2], np.zeros_like(self.depth))
+        reference = self.load(max_side=40)
+        with tempfile.TemporaryDirectory() as run:
+            targets = MoGeTargets(self.parser, [1, 2, 3], self.cache, max_side=40, work_dir=run)
+            self.assertEqual(targets.metadata()["target_storage"], "run_directory_temporary_file")
+            self.assertEqual(targets.metadata()["per_view"], reference.metadata()["per_view"])
+            self.assertEqual(list(targets.views), [1, 3])
+            for i in (3, 1, 3):
+                expected, actual = reference.views[i], targets.views[i]
+                self.assertEqual(actual.name, expected.name)
+                for field in ("depth", "normal", "valid", "K", "c2w"):
+                    np.testing.assert_array_equal(getattr(actual, field), getattr(expected, field))
+            dense = weakref.ref(actual.depth)
+            del actual
+            self.assertIsNone(dense())
+            with self.assertRaises(KeyError):
+                targets.views[2]
 
     def test_reject_wrong_backend_heldout_input_and_changed_photo(self):
         with self.assertRaisesRegex(ValueError, "training split"):

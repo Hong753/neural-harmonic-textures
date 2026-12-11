@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from tqdm import tqdm
 
 
 def _cells(xyz, labels, origin, width):
@@ -42,6 +43,36 @@ def _load_caches(evidence_dir, parser):
                 raise ValueError(f"Images or calibration changed since evidence export in {root}")
         caches[root] = set(m["images"])
     return caches
+
+
+def _evidence_views(parser, training_parser_indices, caches, *, view_limit):
+    ids = np.unique(np.asarray(training_parser_indices, dtype=np.int64))
+    if np.any((ids < 0) | (ids >= len(parser.image_names))) or np.any(ids % parser.test_every == 0):
+        raise ValueError("Expected camera indices from the actual training split")
+    selected = np.asarray([i for i in ids if any(parser.image_names[i] in names for names in caches.values())],
+                          dtype=np.int64)
+    if not len(selected):
+        raise ValueError("No cached evidence for the selected training images")
+    if view_limit is not None and len(selected) > view_limit:
+        selected = selected[np.linspace(0, len(selected) - 1, view_limit, dtype=int)]
+    return selected
+
+
+def _camera_stations(parser, selected, min_baseline):
+    """Group a camera with the first station whose anchor is within the baseline."""
+    positions = parser.camtoworlds[:, :3, 3]
+    anchors = np.empty((len(selected), 3), dtype=positions.dtype)
+    stations = []
+    for camera_id in selected:
+        position = positions[camera_id]
+        offsets = anchors[:len(stations)] - position
+        nearby = np.flatnonzero(np.einsum("ij,ij->i", offsets, offsets) < min_baseline ** 2)
+        if len(nearby):
+            stations[nearby[0]].append(camera_id)
+        else:
+            anchors[len(stations)] = position
+            stations.append([camera_id])
+    return stations
 
 
 def _visible(xyz, c2w, K, size, shape):
@@ -93,16 +124,18 @@ def _mask_interior(segments, x, y, planes):
     return trusted, boundary
 
 
-def _vote_one_file(path, xyz, labels, cells, n_cells, planes, tolerance, c2w, K, size):
+def _vote_one_file(path, xyz, labels, cells, n_cells, planes, tolerance, c2w, K, size, projections):
     with np.load(path, allow_pickle=False) as file:
         depth, normal = file["depth"], file["normal"]
-        valid = file["valid"] if "valid" in file else np.ones(depth.shape, bool)
-        seg = file["segments"] if "segments" in file else None
+        valid = file["valid"] if "valid" in file.files else np.ones(depth.shape, bool)
+        seg = file["segments"] if "segments" in file.files else None
     if (depth.ndim != 2 or not depth.size or normal.shape != (*depth.shape, 3)
             or valid.shape != depth.shape or (seg is not None and
             (seg.shape != depth.shape or seg.dtype.kind not in "iu"))):
         raise ValueError(f"Inconsistent evidence map shapes or labels: {path}")
-    rows, x, y, z = _visible(xyz, c2w, K, size, depth.shape)
+    if depth.shape not in projections:
+        projections[depth.shape] = _visible(xyz, c2w, K, size, depth.shape)
+    rows, x, y, z = projections[depth.shape]
     pred = depth[y, x].astype(np.float64)
     ok = valid[y, x].astype(bool) & (pred > 0) & np.isfinite(pred)
     if ok.sum() < 64:
@@ -140,20 +173,15 @@ def _vote_one_file(path, xyz, labels, cells, n_cells, planes, tolerance, c2w, K,
     return (g >= 2) & (g >= 2 * b), (b >= 2) & (b >= 2 * g)
 
 
-def refine_with_images(prior, parser, training_parser_indices, *, evidence_dir):
+def refine_with_images(prior, parser, training_parser_indices, *, evidence_dir, all_evidence_views=False):
     """Reduce LiDAR confidence only in cells contradicted across multiple training views.
 
     Positive masks are per-image plane instances. Their IDs never propagate
     across images. Unknown, occluded and uncalibrated supports abstain.
     """
     caches = _load_caches(evidence_dir, parser)
-    ids = np.unique(np.asarray(training_parser_indices, dtype=np.int64))
-    if np.any((ids < 0) | (ids >= len(parser.image_names))) or np.any(ids % parser.test_every == 0):
-        raise ValueError("Plane evidence needs the actual training split's parser indices")
-    selected = [i for i in ids if any(parser.image_names[i] in available for available in caches.values())]
-    if not selected:
-        raise ValueError("No cached evidence for the selected training images")
-    selected = np.asarray(selected)[np.linspace(0, len(selected) - 1, min(96, len(selected)), dtype=int)]
+    selected = _evidence_views(parser, training_parser_indices, caches,
+                               view_limit=None if all_evidence_views else 96)
     points, labels, weights = parser.points, prior["labels"], prior["confidence"]
     stats = {"cache_dirs": [str(p) for p in caches], "selected_train_views": len(selected),
              "voting_views": 0, "rejected_or_empty_predictions": 0, "cells_with_votes": 0,
@@ -177,21 +205,14 @@ def refine_with_images(prior, parser, training_parser_indices, *, evidence_dir):
     keys, inv = np.unique(_cells(xyz[planar], labs[planar], origin, width), return_inverse=True)
     cell = np.full(count, -1, dtype=int)
     cell[planar] = inv.ravel()
-    yes, no = np.zeros(len(keys), np.int16), np.zeros(len(keys), np.int16)
+    yes, no = np.zeros(len(keys), np.int32), np.zeros(len(keys), np.int32)
     # Group physically adjacent frames before accumulating evidence. A camera
     # pan at one station can see several regions, but it cannot independently
     # confirm the same region twice without another geometric baseline.
     min_baseline = max(3 * tol, .1 * width)
-    stations = []
-    for image_id in selected:
-        center = parser.camtoworlds[image_id, :3, 3]
-        for origin_xyz, members in stations:
-            if np.linalg.norm(center - origin_xyz) < min_baseline:
-                members.append(image_id)
-                break
-        else:
-            stations.append((center, [image_id]))
-    for _, members in stations:
+    stations = _camera_stations(parser, selected, min_baseline)
+    for members in tqdm(stations, desc="Verifying training-view plane geometry", unit="station",
+                        disable=len(stations) < 8):
         station_good, station_bad = np.zeros(len(keys), bool), np.zeros(len(keys), bool)
         for image_id in members:
             name = parser.image_names[image_id]
@@ -201,11 +222,12 @@ def refine_with_images(prior, parser, training_parser_indices, *, evidence_dir):
             if len(parser.params_dict[cid]):
                 raise ValueError(f"Plane evidence expects undistorted pinhole images: {name}")
             good, bad = np.zeros(len(keys), bool), np.zeros(len(keys), bool)
+            projections = {}
             for root, names in caches.items():
                 if name not in names:
                     continue
                 vote = _vote_one_file(root / (name + ".npz"), xyz, labs, cell, len(keys), prior["planes"],
-                                      tol, c2w, parser.Ks_dict[cid], parser.imsize_dict[cid])
+                                      tol, c2w, parser.Ks_dict[cid], parser.imsize_dict[cid], projections)
                 if vote is None:
                     stats["rejected_or_empty_predictions"] += 1
                     continue

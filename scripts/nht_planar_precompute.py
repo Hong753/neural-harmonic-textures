@@ -53,13 +53,16 @@ def _source_identity(parser, ids):
     }
 
 
-def _cache_inputs(directories, parser, train_ids):
+def _cache_inputs(directories, parser, train_ids, *, all_evidence_views=False):
     train = {parser.image_names[i] for i in train_ids}
     caches, geometry_dirs, has_masks = [], [], False
     for root in dict.fromkeys(Path(d).resolve() for d in directories):
         manifest = root / "manifest.json"
         spec = json.loads(manifest.read_text())
         names = sorted(train.intersection(spec["images"]))
+        if all_evidence_views and len(names) != len(train):
+            raise ValueError(f"Full-view fitting needs evidence for all {len(train)} training images; "
+                             f"found {len(names)} in {root}")
         if not names:
             raise ValueError(f"No selected training views have evidence in {root}")
         if any(Path(name).is_absolute() or ".." in Path(name).parts for name in names):
@@ -95,10 +98,10 @@ def _evidence_rgb_hash(parser, caches):
 
 
 def build_prior(parser, train_indices, scene_scale, *, voxel_fraction, tolerance_fraction,
-                evidence_dirs, discover):
+                evidence_dirs, discover, all_evidence_views=False):
     """Fit native geometry, optionally add multi-view mask proposals, then verify depth/normals."""
     ids = _train_indices(parser, train_indices)
-    caches, geometry_dirs, has_masks = _cache_inputs(evidence_dirs, parser, ids)
+    caches, geometry_dirs, has_masks = _cache_inputs(evidence_dirs, parser, ids, all_evidence_views=all_evidence_views)
     if discover and not has_masks:
         raise ValueError("Plane discovery needs a cache containing per-image segments")
     if not discover and any(not c["has_geometry"] for c in caches):
@@ -108,15 +111,17 @@ def build_prior(parser, train_indices, scene_scale, *, voxel_fraction, tolerance
                              voxel_fraction=voxel_fraction, tolerance_fraction=tolerance_fraction)
     if discover:
         from nht_plane_discovery import discover_from_images
-        prior = discover_from_images(prior, parser, ids, evidence_dir=[Path(c["directory"]) for c in caches])
+        prior = discover_from_images(prior, parser, ids, evidence_dir=[Path(c["directory"]) for c in caches],
+                                     all_evidence_views=all_evidence_views)
     if geometry_dirs:
-        prior = refine_with_images(prior, parser, ids, evidence_dir=geometry_dirs)
+        prior = refine_with_images(prior, parser, ids, evidence_dir=geometry_dirs,
+                                   all_evidence_views=all_evidence_views)
     prior["evidence_provenance"] = caches
     return prior
 
 
 def precompute(directory, parser, train_indices, scene_scale, *, voxel_fraction, tolerance_fraction,
-               evidence_dirs, discover, reuse=False):
+               evidence_dirs, discover, reuse=False, all_evidence_views=False):
     directory = Path(directory).resolve()
     if directory.is_relative_to(Path(parser.data_dir).resolve()):
         raise ValueError("Choose a prior output outside the input scene")
@@ -128,10 +133,12 @@ def precompute(directory, parser, train_indices, scene_scale, *, voxel_fraction,
                                  tolerance_fraction=tolerance_fraction)
         if bool(prior["image_discovery"]) != discover:
             raise ValueError(f"Existing prior has a different plane discovery setting: {directory}")
+        if prior["all_evidence_views"] != all_evidence_views:
+            raise ValueError(f"Existing prior used a different evidence view selection: {directory}")
         preview = directory / "plane_preview.ply"
         if not preview.is_file() or not preview.stat().st_size:
             raise ValueError(f"Existing prior is missing its plane preview: {preview}")
-        caches, _, _ = _cache_inputs(evidence_dirs, parser, ids)
+        caches, _, _ = _cache_inputs(evidence_dirs, parser, ids, all_evidence_views=all_evidence_views)
         # A migration can leave the recorded absolute path as a symlink to the new export.
         recorded = [{**c, "directory": str(Path(c["directory"]).resolve())}
                     for c in prior["evidence_provenance"]]
@@ -140,7 +147,8 @@ def precompute(directory, parser, train_indices, scene_scale, *, voxel_fraction,
         print(f"Reusing validated LiDAR plane prior: {directory}", flush=True)
         return
     prior = build_prior(parser, ids, scene_scale, voxel_fraction=voxel_fraction,
-                        tolerance_fraction=tolerance_fraction, evidence_dirs=evidence_dirs, discover=discover)
+                        tolerance_fraction=tolerance_fraction, evidence_dirs=evidence_dirs, discover=discover,
+                        all_evidence_views=all_evidence_views)
     directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory.parent, prefix=".nht-plane-fit-") as temporary:
         stage = Path(temporary) / "prior"
@@ -156,6 +164,7 @@ def precompute(directory, parser, train_indices, scene_scale, *, voxel_fraction,
             patch = prior["labels"][start:start + 262144]
             counts += np.bincount(patch[patch >= 0], minlength=len(counts))
         summary = {
+            "all_evidence_views": all_evidence_views,
             "plane_count": len(counts), "point_counts_by_plane_id": counts.tolist(),
             "native_points": len(parser.points), "labeled_points": int(counts.sum()),
             "effective_points": int(np.count_nonzero(prior["confidence"] > 0)),
@@ -206,6 +215,7 @@ def load_precomputed(directory, parser, train_indices, scene_scale, *, voxel_fra
         prior.update(tolerance=float(f["tolerance"]), voxel_size=float(f["voxel_size"]))
     for key in ("fit_diagnostics", "image_evidence", "image_discovery", "evidence_provenance"):
         prior[key] = meta[key]
+    prior["all_evidence_views"] = meta.get("all_evidence_views", False)
     return prior
 
 
@@ -216,6 +226,8 @@ def main():
     ap.add_argument("--reuse", action="store_true", help="Reuse a completed fit after validating its inputs and settings")
     ap.add_argument("--evidence", type=Path, action="append", default=[], help="Repeat once per model cache")
     ap.add_argument("--discover", action="store_true", help="Discover additional planes from training-view masks")
+    ap.add_argument("--all-evidence-views", action="store_true",
+                    help="Require every selected training view in each cache and use them all for discovery and verification")
     ap.add_argument("--voxel-fraction", type=float, default=.006)
     ap.add_argument("--tolerance-fraction", type=float, default=.0012)
     args = ap.parse_args()
@@ -230,6 +242,7 @@ def main():
                     load_exposure=False, native_images_factor=True)
     precompute(output, parser, Dataset(parser, split="train").indices, parser.scene_scale * 1.1,
                evidence_dirs=args.evidence, discover=args.discover, reuse=args.reuse,
+               all_evidence_views=args.all_evidence_views,
                voxel_fraction=args.voxel_fraction, tolerance_fraction=args.tolerance_fraction)
 
 
