@@ -49,10 +49,11 @@ class LidarSplitGrowth:
         self.placement_rng = np.random.default_rng(placement_seed)
         self.events = 0
         self.pruned_total = self.cloned_total = 0
+        self._surface_seeds = np.empty((0, 3), dtype=self.points.dtype)
 
     @property
     def active_ids(self):
-        """Native LiDAR row or, in continuous mode, ancestor in checkpoint order."""
+        """Native row if nonnegative. Negative -(i+1) indexes a camera-guided seed."""
         return self._ids
 
     def metadata(self):
@@ -60,11 +61,30 @@ class LidarSplitGrowth:
             "mode": self.mode, "source_points": len(self.points), "initial_points": self.initial_count,
             "active_points": len(self._ids), "refine_events": self.events, "pruned_total": self.pruned_total,
             "cloned_total": self.cloned_total, "per_event_fraction": self.fraction,
+            "surface_seeds_total": len(self._surface_seeds),
             "min_opacity": self.min_opacity, "first_event": "prune_only",
             "parent_priority": "positive_opacity_adam_exp_avg_sq", "candidate_multiplier": 4,
             "placement": ("prior_vacancy_within_three_parent_sigmas" if self.mode == "discrete"
                           else "half_sigma_along_longest_principal_axis"),
         }
+
+    @torch.no_grad()
+    def add_surface_seeds(self, runner, values):
+        """Append camera-guided rows with separate ancestry, preserving optimizer bindings."""
+        if self.mode != "continuous" or len(runner.splats["means"]) != len(self._ids):
+            raise ValueError("Surface seeds require a synchronized continuous LiDAR population")
+        xyz = values["means"]
+        if not len(xyz):
+            return
+        end = len(self._surface_seeds) + len(xyz)
+        id_dtype = np.int64 if end > np.iinfo(self._ids.dtype).max else self._ids.dtype
+        seed_ids = -np.arange(len(self._surface_seeds) + 1, end + 1, dtype=id_dtype)
+        ids = np.concatenate((self._ids, seed_ids))
+        anchors = np.concatenate((self._surface_seeds, xyz.detach().cpu().numpy()))
+        keep = torch.ones(len(self._ids), dtype=torch.bool, device=xyz.device)
+        parents = torch.empty(0, dtype=torch.long, device=xyz.device)
+        resize_population(runner, keep, parents, birth_values=values)
+        self._ids, self._surface_seeds = ids, anchors
 
     def _parents(self, runner, alpha, survivors):
         count = len(alpha)
@@ -199,7 +219,11 @@ class LidarSplitGrowth:
             raise RuntimeError("Vacant and active LiDAR row counts disagree")
         for start in range(0, len(means), 262144):
             rows = slice(start, min(len(means), start + 262144))
-            expected = torch.as_tensor(self.points[self._ids[rows]], device=means.device, dtype=means.dtype)
+            ids = self._ids[rows]
+            native = ids >= 0
+            anchors = self.points[ids.clip(min=0)].copy()
+            anchors[~native] = self._surface_seeds[-(ids[~native].astype(np.int64) + 1)]
+            expected = torch.as_tensor(anchors, device=means.device, dtype=means.dtype)
             if not torch.equal(means[rows], expected):
-                raise RuntimeError("Fixed center moved away from its native LiDAR row")
+                raise RuntimeError("Fixed center moved away from its initialization row")
         return len(means)

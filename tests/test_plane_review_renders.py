@@ -55,6 +55,15 @@ class TestEvaluationRenders(unittest.TestCase):
             self.inventory.resolve(item["id"])
         self.assertEqual(len(self.inventory.list()), 2)
 
+    def test_surface_run_is_discoverable_alongside_prior_runs(self):
+        filename = "val_subset_step999_0000.png"
+        for run in ["planar-moge_all", "surface_all", "continuous"]:
+            folder = self.run.parent / run / "renders"
+            folder.mkdir(parents=True)
+            (folder / filename).write_bytes(PNG)
+        self.assertEqual([row["run"] for row in self.inventory.list()],
+                         ["surface_all", "planar-moge_all", "continuous"])
+
     def test_scene_boundaries_and_stale_symlinks(self):
         self.renders.mkdir(parents=True)
         outside = self.run.parents[1] / "other-run"

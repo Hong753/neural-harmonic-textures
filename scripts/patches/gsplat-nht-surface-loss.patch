@@ -1,0 +1,17 @@
+--- a/examples/simple_trainer_nht.py
++++ b/examples/simple_trainer_nht.py
+@@ -1421,5 +1421,14 @@
+                 # monitor the pose error if we inject noise
+                 pose_err = F.l1_loss(camtoworlds_gt, camtoworlds)
+                 desc += f"pose err={pose_err.item():.6f}| "
++            surface_prior = getattr(self, "surface_prior_loss", None)
++            if surface_prior is not None and not in_color_refine:
++                # RGB gradients are already accumulated; render geometry on a separate graph.
++                surface_term = surface_prior(step)
++                if surface_term is not None:
++                    surface_term.backward()
++                    loss = loss.detach() + surface_term.detach()
++                    desc += f"surface={surface_term.detach().item():.5f}| "
++                del surface_term
+             desc += f"#GS={len(self.splats['means'])}| "
+             pbar.set_description(desc)

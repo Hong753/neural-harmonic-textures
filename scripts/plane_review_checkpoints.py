@@ -11,7 +11,7 @@ from zipfile import BadZipFile, ZipFile
 
 # The trainer writes zero-based step indices in the filename.
 CHECKPOINT_NAME = re.compile(r"ckpt_(0|[1-9][0-9]*)_rank0\.pt")
-RUN_ORDER = {"planar-moge_all": 0, "continuous": 1}
+RUN_ORDER = {"surface_all": 0, "planar-moge_all": 1, "continuous": 2}
 
 
 @lru_cache(maxsize=256)
@@ -64,7 +64,7 @@ class CheckpointInventory:
             for run, update, path, signature in self._candidates()
             if _complete_archive(path, signature)
         ]
-        rows.sort(key=lambda row: (RUN_ORDER.get(row["run"], 2), row["run"], -row["update"]))
+        rows.sort(key=lambda row: (RUN_ORDER.get(row["run"], len(RUN_ORDER)), row["run"], -row["update"]))
         return rows
 
     def resolve(self, checkpoint_id):

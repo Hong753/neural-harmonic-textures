@@ -2,11 +2,11 @@
 # Run a single stage of the combined SAM 3, PixelwisePlanarity and MoGe-3 experiment.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-usage='Usage: bash scripts/run_planar_nht_stage.sh orange4f|orange_office masks|geometry|train [GPU_ID]'
+usage='Usage: bash scripts/run_planar_nht_stage.sh orange4f|orange_office masks|geometry|train|surface-targets|surface-train|surface-mesh|surface [GPU_ID]'
 if (( $# < 2 || $# > 3 )); then echo "$usage" >&2; exit 2; fi
 scene="$1"
 stage="$2"
-case "$stage" in masks|geometry|train) ;; *) echo "$usage" >&2; exit 2 ;; esac
+case "$stage" in masks|geometry|train|surface-targets|surface-train|surface-mesh|surface) ;; *) echo "$usage" >&2; exit 2 ;; esac
 case "$scene" in
     orange4f)
         gpu="${3:-0}"
@@ -31,6 +31,28 @@ export PIXELWISE_CACHE="$PLANE_CACHE/pixelwise" MOGE_CACHE="$PLANE_CACHE/moge3"
 export PLANE_PRIOR_DIR="$PLANE_CACHE/prior" RESULT_DIR="$OUTPUT_ROOT/planar-moge_all"
 export DATA_CACHE="$OUTPUT_ROOT/inputs/factor1" NHT_LOG_ROOT="$OUTPUT_ROOT"
 unset PLANE_EVIDENCE_DIRS DISCOVER_PLANES
+if [[ "$stage" == surface* ]]; then
+    export SURFACE_TARGETS="$PLANE_CACHE/surface_targets"
+    export RESULT_DIR="$OUTPUT_ROOT/surface_all"
+    echo "$scene | GPU $gpu | surface targets: $SURFACE_TARGETS | training: $RESULT_DIR"
+    if [[ "$stage" == surface-targets || "$stage" == surface ]]; then
+        if [[ ! -s "$PLANE_CACHE/sam3/manifest.json" || ! -s "$PIXELWISE_CACHE/manifest.json" || ! -s "$MOGE_CACHE/manifest.json" ]]; then
+            bash scripts/prepare_office_planes.sh "$gpu" surface-evidence
+        fi
+        python scripts/nht_surface_targets.py --source "$SOURCE" --cache "$PLANE_CACHE" --output "$SURFACE_TARGETS"
+    fi
+    if [[ "$stage" == surface-train || "$stage" == surface ]]; then
+        bash scripts/train_a100_orange4f.sh surface "$gpu"
+    fi
+    if [[ "$stage" == surface-mesh || "$stage" == surface ]]; then
+        mesh_args=()
+        if [[ -n "${MESH_UPDATE:-}" ]]; then mesh_args+=(--update "$MESH_UPDATE"); fi
+        if [[ -n "${MESH_MAX_DEPTH:-}" ]]; then mesh_args+=(--max-depth "$MESH_MAX_DEPTH"); fi
+        CUDA_VISIBLE_DEVICES="$gpu" python scripts/extract_nht_surface_mesh.py --run "$RESULT_DIR" \
+            --targets "$SURFACE_TARGETS" --voxel-size "${MESH_VOXEL_SIZE:-0.02}" "${mesh_args[@]}"
+    fi
+    exit 0
+fi
 echo "$scene | GPU $gpu | source: $SOURCE | all training views | priors: $PLANE_CACHE | training: $RESULT_DIR"
 if [[ "$stage" != train ]]; then
     exec bash scripts/prepare_office_planes.sh "$gpu" "$stage"

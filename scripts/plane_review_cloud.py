@@ -99,7 +99,7 @@ def _cloud_html(path):
                       np.column_stack([data[name] for name in ("red", "green", "blue")]), data["plane_id"])
 
 
-def cloud_html(xyz, rgb, labels, *, camera_local=False):
+def cloud_html(xyz, rgb, labels, *, camera_local=False, title=None):
     """Create an orbitable cloud from sampled XYZ, uint8 RGB, and per-point plane IDs."""
     xyz = np.asarray(xyz, dtype=np.float64)
     rgb, labels = np.asarray(rgb), np.asarray(labels)
@@ -134,7 +134,8 @@ def cloud_html(xyz, rgb, labels, *, camera_local=False):
     metadata = {"groups": list(zip(ids.tolist(), counts.tolist())), "fullRadius": full_radius / fit_radius,
                 "center": center.tolist(), "worldRadius": fit_radius, "cameraLocal": camera_local}
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
-    title = "Single-camera PixelwisePlanarity planes" if camera_local else "Fitted LiDAR planes"
+    if title is None:
+        title = "Single-camera PixelwisePlanarity planes" if camera_local else "Fitted LiDAR planes"
     page = template.replace("{{CLOUD_TITLE}}", title)
     page = page.replace("{{CLOUD_METADATA}}", json.dumps(metadata, allow_nan=False, separators=(",", ":")))
     page = page.replace("{{CLOUD_POINTS}}", base64.b64encode(packed.tobytes()).decode("ascii"))

@@ -3,10 +3,10 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 source scripts/nht_conda.sh
-usage='Usage: bash scripts/prepare_office_planes.sh [GPU_ID [all|masks|geometry]]'
+usage='Usage: bash scripts/prepare_office_planes.sh [GPU_ID [all|masks|geometry|surface-evidence]]'
 if (( $# > 2 )); then echo "$usage" >&2; exit 2; fi
 stage="${2:-all}"
-case "$stage" in all|masks|geometry) ;; *) echo "$usage" >&2; exit 2 ;; esac
+case "$stage" in all|masks|geometry|surface-evidence) ;; *) echo "$usage" >&2; exit 2 ;; esac
 if [[ -n "${1:-}" ]]; then export CUDA_VISIBLE_DEVICES="$1"; fi
 
 scene="${SOURCE:-/data/colmap_scenes/orange_office}"
@@ -71,7 +71,7 @@ setup_model() {
 
 shared=(--source "$scene" --views "$views")
 review_args=(--cache "$cache")
-if [[ "$stage" != geometry ]]; then
+if [[ "$stage" != geometry && ( "$stage" != surface-evidence || ! -s "$cache/sam3/manifest.json" ) ]]; then
     setup_model sam3 sam3.model.sam3_image_processor
     python scripts/prepare_nht_plane_evidence.py --backend sam3 --prompt-set "$prompt_set" "${sam_args[@]}" "${shared[@]}" \
         --output "$cache/sam3" "${previews[@]}"
@@ -81,7 +81,8 @@ if [[ "$stage" != geometry ]]; then
     fi
 fi
 
-if [[ "$stage" == masks || ( "$stage" == all && "${WITH_PIXELWISE:-0}" == 1 ) ]]; then
+if [[ "$stage" == masks || ( "$stage" == surface-evidence && ! -s "$px_cache/manifest.json" ) ||
+      ( "$stage" == all && "${WITH_PIXELWISE:-0}" == 1 ) ]]; then
     setup_model pixelwise pxwplanar.inference.planarity.moge_inference
     python scripts/prepare_nht_plane_evidence.py --backend pixelwise-planarity "${shared[@]}" \
         --output "$px_cache" "${previews[@]}"
@@ -102,9 +103,12 @@ if [[ "$stage" == geometry ]]; then
     done
     reuse+=(--reuse)
 fi
-setup_model moge3 moge.model.v3
-python scripts/prepare_nht_plane_evidence.py --backend moge3 "${moge_args[@]}" "${shared[@]}" \
-    --output "$moge_cache"
+if [[ "$stage" != surface-evidence || ! -s "$moge_cache/manifest.json" ]]; then
+    setup_model moge3 moge.model.v3
+    python scripts/prepare_nht_plane_evidence.py --backend moge3 "${moge_args[@]}" "${shared[@]}" \
+        --output "$moge_cache"
+fi
+if [[ "$stage" == surface-evidence ]]; then exit 0; fi
 evidence=(--evidence "$cache/sam3" --evidence "$moge_cache")
 review_args+=(--moge "$moge_cache")
 if [[ "$stage" == geometry || "${WITH_PIXELWISE:-0}" == 1 ]]; then

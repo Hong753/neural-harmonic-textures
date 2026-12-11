@@ -163,6 +163,8 @@ def main():
     ap.add_argument("--moge-max-side", type=int, default=384)
     ap.add_argument("--moge-depth-weight", type=float, default=.02)
     ap.add_argument("--moge-normal-weight", type=float, default=.01)
+    ap.add_argument("--surface-targets", type=Path,
+                    help="Dense multiview surface targets for plane supervision and coverage-driven births")
     ap.add_argument("--scene-profile", choices=("nht", "large50", "large100"),
                     help="Position/scale learning rates; default large50 for warmup, nht otherwise")
     ap.add_argument("--result-dir", type=Path)
@@ -173,6 +175,15 @@ def main():
     args = ap.parse_args()
     split_growth = args.position_policy in ("fixed-split", "warmup-split")
     warmup = args.position_policy in ("warmup", "warmup-split")
+    if args.surface_targets:
+        if not (args.position_policy == "warmup-split" and args.uncapped and args.colmap_lidar
+                and args.data_factor == 1 and args.train_views == 0 and args.feature_adam == "gpu"):
+            ap.error("--surface-targets requires the native full-view continuous LiDAR recipe with GPU Adam")
+        if args.lidar_planes or args.moge_supervision:
+            ap.error("The surface arm uses its own dense geometry targets and loss")
+        args.surface_targets = args.surface_targets.expanduser().resolve()
+        if not (args.surface_targets / "manifest.json").is_file():
+            ap.error(f"Prepare the complete surface targets first: {args.surface_targets}")
     if args.lidar_planes and not (args.position_policy == "warmup-split" and args.colmap_lidar
                                   and args.uncapped and args.data_factor == 1):
         ap.error("--lidar-planes needs the native, uncapped, full-resolution continuous LiDAR run")
@@ -246,6 +257,8 @@ def main():
         subset_suffix += "_hostadam"
     if args.lidar_planes:
         subset_suffix += "_planar_moge" if args.moge_supervision else "_planar"
+    if args.surface_targets:
+        subset_suffix += "_surface"
     result = (args.result_dir or DEFAULT_OUTPUT_ROOT /
               f"nht_fused48_{cap_max if cap_max is not None else 'uncapped'}_factor{args.data_factor}_probe_"
               f"{args.variant}_{args.stop_step}{subset_suffix}").expanduser().resolve()
@@ -405,10 +418,12 @@ def main():
         policy_cls = SplitPositionPolicy if split_growth else PositionPolicy
         runner.position_policy = policy_cls("warmup" if warmup else "fixed",
                                             freeze_steps=args.warmup_steps, ramp_steps=args.ramp_steps)
-        means = runner.splats["means"].detach()
-        anchor_indices = torch.arange(0, initial_count, max(1, (initial_count + 1023)//1024),
-                                      device=means.device)
-        initial_anchors = means.index_select(0, anchor_indices).clone()
+        if not split_growth:
+            means = runner.splats["means"].detach()
+            anchor_indices = torch.arange(0, initial_count, max(1, (initial_count + 1023)//1024),
+                                          device=means.device)
+            initial_anchors = means.index_select(0, anchor_indices)
+            del means
         if warmup and args.stop_step <= args.warmup_steps:
             print("This probe ends during the fixed-position warmup.", flush=True)
     if split_growth:
@@ -429,6 +444,8 @@ def main():
                     and since_warmup % cfg.strategy.refine_every == 0
                     and step < cfg.max_steps - cfg.color_refine_steps):
                 runner.lidar_growth.grow(runner, step=update)
+                if args.surface_targets:
+                    surface_growth.refine(runner, update)
 
         runner.after_position_update = after_position_update
     # Subsetting views leaves the selected initial cloud and normalization intact.
@@ -510,6 +527,22 @@ def main():
         (result / "moge_geometry.json").write_text(json.dumps(targets.metadata(), indent=2) + "\n")
         print(f"Direct MoGe-3 depth/normal supervision: {len(targets.views)} calibrated training views, "
               f"every {args.moge_every} updates, max side {args.moge_max_side}px. Cache: {moge_cache}", flush=True)
+    if args.surface_targets:
+        from nht_surface_growth import SurfaceGrowth
+        from nht_surface_targets import SurfaceTargets
+        from nht_surface_training import SurfaceSupervision
+
+        targets = SurfaceTargets(args.surface_targets, parser=runner.parser,
+                                 train_indices=np.asarray(original_trainset.indices))
+        surface_growth = SurfaceGrowth(targets, scene_scale=float(runner.scene_scale),
+                                      near_plane=cfg.near_plane, far_plane=cfg.far_plane)
+        surface = SurfaceSupervision(targets, directory=result, near_plane=cfg.near_plane, far_plane=cfg.far_plane,
+                                     geometry_stop=cfg.max_steps - cfg.color_refine_steps, growth=surface_growth)
+        surface_growth.initialize(runner)
+        runner.surface_prior_loss = lambda step: surface.loss(step, runner.splats)
+        print(f"Full-mask geometry supervision and coverage-driven densification: "
+              f"{len(targets.views):,} training cameras; {len(runner.splats['means']):,} initial Gaussians.",
+              flush=True)
     original_valset = runner.valset
     indices = np.linspace(0, len(original_valset) - 1,
                           min(args.eval_views, len(original_valset)), dtype=int).tolist()
@@ -560,6 +593,10 @@ def main():
         )
     if args.moge_supervision:
         metadata["moge_supervision"] = moge.metadata()
+    if args.surface_targets:
+        metadata.update(surface_targets=str(args.surface_targets), surface_supervision=surface.metadata(),
+                        surface_growth=surface_growth.metadata(), native_initial_points=initial_count,
+                        initial_points=len(runner.splats["means"]))
     meta_path = result / "probe.json"
     meta_path.write_text(json.dumps(metadata, indent=2) + "\n")
     print("Initial health:", json.dumps(metadata["initial_health"]), flush=True)
@@ -574,6 +611,8 @@ def main():
         runner.writer.close()
     if args.moge_supervision:
         metadata["moge_supervision"] = moge.metadata()
+    if args.surface_targets:
+        metadata.update(surface_supervision=surface.metadata(), surface_growth=surface_growth.metadata())
     metadata["final_health"] = health_report(runner.splats, cfg.strategy.min_opacity)
     if split_growth:
         metadata["lidar_split_growth"] = runner.lidar_growth.metadata()

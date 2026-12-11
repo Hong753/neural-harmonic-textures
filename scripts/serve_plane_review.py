@@ -18,8 +18,10 @@ from plane_review_checkpoints import CheckpointInventory
 from plane_review_camera3d import camera_cloud, camera_inventory
 from plane_review_cloud import LiveCloud, live_page
 from plane_review_layers import LayerStore, SOURCES
+from plane_review_meshes import ASSETS as MESH_ASSETS, SceneMeshes
 from plane_review_renderer import RendererManager
 from plane_review_renders import RenderInventory
+from plane_review_surface import SurfaceReview
 
 
 SCENE_PORTS = {"orange4f": 8097, "orange_office": 8098}
@@ -93,6 +95,8 @@ class SceneRuns:
         self.scene = scene
         self.checkpoints = CheckpointInventory(root)
         self.renders = RenderInventory(root)
+        self.meshes = SceneMeshes(root)
+        self.surface = SurfaceReview(root / "priors/planargs_all/surface_targets")
         self.renderer = renderer
 
 
@@ -111,14 +115,14 @@ class ReviewHandler(SimpleHTTPRequestHandler):
 
     def log_request(self, code="-", size="-"):
         path = urlsplit(self.path).path
-        poll = path in ("/_status.json", "/api/reconstruction", "/api/renders", "/api/cloud/status") or path.endswith("/views")
+        poll = path in ("/_status.json", "/api/reconstruction", "/api/renders", "/api/cloud/status", "/api/surface/meshes") or path.endswith("/views")
         if code != 200 or not poll:
             super().log_request(code, size)
 
     def end_headers(self):
         path = urlsplit(self.path).path
         if (path in ("/", "/index.html", "/camera", "/camera/", "/cloud.html", "/review-data.js", "/_status.json")
-                or path.startswith(("/prior/", "/api/", "/reconstruction", "/renders", "/camera/", "/pixelwise-3d"))):
+                or path.startswith(("/prior/", "/api/", "/reconstruction", "/renders", "/camera/", "/pixelwise-3d", "/surface"))):
             self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
@@ -145,10 +149,42 @@ class ReviewHandler(SimpleHTTPRequestHandler):
     def send_head(self):
         path = urlsplit(self.path).path
         pages = {"/reconstruction": "plane_review_reconstruction.html", "/renders": "plane_review_renders.html",
-                 "/camera": "plane_review_camera_live.html", "/pixelwise-3d": "plane_review_camera3d.html"}
+                 "/camera": "plane_review_camera_live.html", "/pixelwise-3d": "plane_review_camera3d.html",
+                 "/surface": "plane_review_surface.html"}
         page = pages.get(path.rstrip("/"))
         if page:
             return self.reply((TEMPLATES / page).read_bytes(), "text/html; charset=utf-8")
+        if path.startswith("/api/surface/"):
+            parts = path.strip("/").split("/")
+            try:
+                if parts[2:] == ["meshes"]:
+                    return self.reply(json.dumps(self.runs.meshes.list()).encode(), "application/json")
+                if len(parts) == 5 and parts[2] == "meshes":
+                    update, name = parts[3:]
+                    stream = self.runs.meshes.open(update, name)
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", MESH_ASSETS[name])
+                        self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
+                        if name == "mesh.ply":
+                            filename = f"{self.runs.scene}-update_{update}.ply"
+                            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                        self.end_headers()
+                    except BaseException:
+                        stream.close()
+                        raise
+                    return stream
+                if parts[2:] == ["views"]:
+                    return self.reply(json.dumps(self.runs.surface.inventory()).encode(), "application/json")
+                if len(parts) == 4:
+                    body, mime = self.runs.surface.asset(parts[2], parts[3])
+                    return self.reply(body, mime)
+            except FileNotFoundError:
+                pass
+            except (ValueError, OSError, KeyError) as exc:
+                self.log_error("Could not read dense surface target: %s", exc)
+                return self.reply(b'{"error":"Could not read surface target."}', "application/json", 422)
+            return self.reply(b'{"error":"Surface target unavailable."}', "application/json", 404)
         if path == "/api/pixelwise-3d/views":
             return self.reply(json.dumps(camera_inventory(self.progress.layers)).encode(), "application/json")
         if path == "/api/reconstruction":
@@ -298,6 +334,7 @@ def main():
         print(f"Serving {directory}", flush=True)
         print(f"Camera comparison: {url}/camera/  |  Camera planes in 3D: {url}/pixelwise-3d/", flush=True)
         print(f"Scene-wide LiDAR planes: {url}/cloud.html  |  Camera projections: {url}/prior/lidar/", flush=True)
+        print(f"Dense surface targets and mesh downloads: {url}/surface/", flush=True)
         print(f"Reconstruction: {url}/reconstruction/  |  Saved renders: {url}/renders/", flush=True)
         print(f"Interactive renderer uses GPU {renderer.gpu} and port {viewer_port} when a checkpoint is loaded.", flush=True)
 

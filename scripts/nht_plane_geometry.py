@@ -70,6 +70,9 @@ class PlanarGeometry:
 
     def _targets(self, xyz, sampled, ancestors):
         """Use only CPU gathers for ancestry; GPU work scales with sampled rows."""
+        # Camera-guided births have no native LiDAR row.
+        native = ancestors >= 0
+        sampled, ancestors = sampled[native], ancestors[native]
         label = self.labels[ancestors]
         confidence = self.confidence[ancestors]
         valid = (label >= 0) & (confidence > 0)

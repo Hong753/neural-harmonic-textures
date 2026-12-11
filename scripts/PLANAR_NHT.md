@@ -1,5 +1,135 @@
 # LiDAR-guided planar geometry for continuous NHT
 
+## Train and mesh the full visible surfaces
+
+Use the `surface` arm for Orange4F and Orange Office. It starts from the
+registered native `points3D` cloud and trains the continuous NHT renderer on
+all training photographs at native resolution. The geometry targets cover
+the visible interiors of walls, floors, desks and other accepted planes.
+Every eighth registered image in filename order is held out. The geometry
+preparation, Gaussian birth proposals and mesh fusion use training cameras.
+
+### Set up once on the A100 server
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git switch experiment/orange4f-local &&
+git pull --ff-only &&
+(python -c 'import open3d' || python -m pip install 'open3d-cpu==0.19.0')
+```
+
+Run the following in two separate terminals. Each command reuses completed
+SAM 3, PixelwisePlanarity and MoGe-3 exports in the scene's output directory,
+prepares the full-view geometry targets, trains for 120,000 updates and
+extracts the final colored triangle mesh.
+
+**Orange4F on GPU 0**
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+bash scripts/run_orange4f_stage.sh surface 0
+```
+
+**Orange Office on GPU 1**
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+bash scripts/run_orange_office_stage.sh surface 1
+```
+
+To inspect each stage before proceeding, use these three commands in the
+activated environment. Substitute `run_orange_office_stage.sh` and GPU
+`1` for Orange Office. The training stage creates a fresh `surface_all`
+run and requires a new output directory. To extract a mesh from a completed
+training run, use `surface-mesh` directly. Set `MESH_UPDATE=30000`, for
+example, to choose a saved checkpoint. Mesh export also accepts
+`MESH_VOXEL_SIZE` and `MESH_MAX_DEPTH`, measured in original COLMAP units.
+
+```bash
+bash scripts/run_orange4f_stage.sh surface-targets 0
+bash scripts/run_orange4f_stage.sh surface-train 0
+bash scripts/run_orange4f_stage.sh surface-mesh 0
+```
+
+### What the surface arm optimizes
+
+1. **Estimate geometry across the visible mask.** PixelwisePlanarity and SAM 3
+   propose image regions. MoGe-3 supplies camera depth and normals. Robust
+   plane fits inside each region can separate surfaces with different normals
+   or offsets, even within one mask. Native LiDAR returns projected into the
+   camera provide scale and reject local depth conflicts. Preparation samples
+   up to 500,000 native rows for this projection. Every native point still
+   initializes a Gaussian. Independent training cameras must corroborate the
+   inferred geometry, including extensions between returns. The target stores
+   a depth, normal, confidence and view-local plane ID per accepted pixel.
+   Nonplanar pixels can also receive verified depth and normals.
+2. **Train appearance and surface geometry together.** Full-resolution RGB
+   retains the fused NHT appearance loss. On an additional camera every four
+   updates during geometry supervision, the renderer produces depth and opacity
+   at up to 512 pixels on the long side. The auxiliary loss combines calibrated
+   depth (0.08), normals (0.02), per-region coplanarity (0.04) and a sparse
+   measured-depth term (0.025). At measured pixels the two depth sources must
+   agree. The auxiliary loss ramps over 3,000 updates from update 1,000.
+   The last 12,000 updates refine appearance.
+3. **Place new geometry in holes.** An initial coverage pass compares the
+   rendered depth and opacity to the verified target planes. Confirmed gaps
+   can receive new, tangent-aligned Gaussians at the backprojected depth,
+   including places with no LiDAR parent. During optimization, the policy
+   collects new coverage observations and rechecks candidates before insertion.
+   After warmup it can also fill nonplanar regions with consistent local normals
+   and depth when at least two neighboring cameras corroborate the surface.
+   The continuous arm's existing detail-driven refinement still runs. The
+   initial sweep can add up to 131,072 Gaussians. Later events can add up to
+   16,384 coverage-driven Gaussians apiece. These limits control insertion
+   rate. The model has no preset maximum population.
+4. **Extract surface geometry.** The extractor renders the checkpoint from the
+   training cameras and fuses depth into a sparse TSDF. It combines rendered
+   and prior depth where they agree, admits verified prior depth in holes,
+   and checks render-only geometry against neighboring views. The default
+   extractor projects the full native `points3D` scan at mesh render resolution.
+   Visible, consistent LiDAR returns supply depth at measured pixels. Occluding or
+   conflicting layers and sharp depth transitions are filtered before fusion.
+   Default mesh settings are a 1,024-pixel maximum render side and 0.02-unit
+   voxels. The far limit starts at 12 source units and extends for longer
+   sightlines supported by the verified cameras. Metric LiDAR makes the voxel
+   spacing 2 cm. The PLY uses the original COLMAP world frame.
+
+### Inspect the outputs
+
+All paths below are relative to
+`/data/3dgs_outputs/<scene>/3dgs_finetuning/a100_nht_native120k/`.
+
+| Output | Location |
+| --- | --- |
+| Per-view targets and completed manifest | `priors/planargs_all/surface_targets/` |
+| Photographs and held-out evaluation renders | `surface_all/renders/` |
+| Covered, occluded and undercovered plane pixels | `surface_all/stats/surface_updates.jsonl` |
+| Refinement events, proposed and inserted Gaussians | `surface_all/stats/surface_growth.jsonl` |
+| Saved checkpoints | `surface_all/ckpts/` |
+| Colored triangle mesh, fusion statistics and per-camera counts | `surface_all/meshes/update_120000/` |
+
+Start or restart the review servers from this checkout with
+`python scripts/serve_plane_review.py --scene orange4f` and
+`python scripts/serve_plane_review.py --scene orange_office` in separate
+activated terminals. Open **Dense surface targets** on each dashboard to inspect
+the accepted planes, confidence, LiDAR returns and camera-registered 3D
+geometry while targets are published. Use **Interactive reconstruction** to
+inspect completed checkpoints. The surface page lists the completed meshes
+with PLY and report downloads. The report includes sampled mesh-ray hit
+coverage and camera-depth errors against the training scan in source units.
+Compare the final held-out RGB metrics with
+the existing `continuous` and `planar-moge_all` runs. Mesh support against
+training inputs measures consistency. Accuracy on unobserved surfaces needs
+independent geometry.
+
+## Earlier point-based planar experiments
+
 The `planar` arm trains a fresh model with the continuous A100 recipe. It
 uses the registered COLMAP `points3D` table as the LiDAR scan, keeps every
 native point at initialization, and writes a separate run. Full-resolution

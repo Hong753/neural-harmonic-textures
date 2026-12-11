@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 from threading import Lock
 
+from plane_review_checkpoints import RUN_ORDER
+
 FILENAME = re.compile(r"(train_sample|val_subset|val)_step([0-9]{1,12})_([0-9]{4,12})\.png")
 PNG_HEADER = b"\x89PNG\r\n\x1a\n"
 PNG_END = b"\0\0\0\0IEND\xaeB\x60\x82"
@@ -114,7 +116,7 @@ class RenderInventory:
             self.folders = {name: cache for name, cache in self.folders.items() if name in seen}
             self.paths = {key: path for key, path, _ in items}
             return sorted((record for _, _, record in items), key=lambda r: (
-                r["run"] != "planar-moge_all", r["run"] != "continuous", r["run"],
+                RUN_ORDER.get(r["run"], len(RUN_ORDER)), r["run"],
                 -r["update"], r["split"], r["camera"],
             ))
 

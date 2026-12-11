@@ -36,13 +36,14 @@ class TestCheckpointInventory(unittest.TestCase):
         self.assertEqual(self.store.list(), [])
         self.put("continuous", "ckpt_119999_rank0.pt")
         self.put("planar-moge_all", "ckpt_6999_rank0.pt")
-        latest = self.put("planar-moge_all", "ckpt_29999_rank0.pt")
+        self.put("planar-moge_all", "ckpt_29999_rank0.pt")
+        latest = self.put("surface_all", "ckpt_6999_rank0.pt")
         self.put("fixed", "ckpt_1999_rank0.pt")
         self.put("planar-moge_all", "ckpt_59999_rank1.pt")
         self.put("planar-moge_all", "ckpt_99999_rank0.pt.tmp")
         rows = self.store.list()
         self.assertEqual([(r["run"], r["update"]) for r in rows], [
-            ("planar-moge_all", 30000), ("planar-moge_all", 7000),
+            ("surface_all", 7000), ("planar-moge_all", 30000), ("planar-moge_all", 7000),
             ("continuous", 120000), ("fixed", 2000),
         ])
         self.assertEqual(self.store.resolve(rows[0]["id"]), latest)

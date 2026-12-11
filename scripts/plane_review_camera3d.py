@@ -19,6 +19,15 @@ def camera_inventory(layers):
     return layers.inventory("pixelwise")
 
 
+def color_segments(rgb, labels, planar):
+    colors = rgb.copy()
+    if np.any(planar):
+        ids, inverse = np.unique(labels[planar], return_inverse=True)
+        palette = np.array([colorsys.hsv_to_rgb((int(i) * .618034) % 1, .8, 1) for i in ids]) * 255
+        colors[planar] = .55 * colors[planar] + .45 * palette[inverse]
+    return colors
+
+
 def backproject(depth, valid, segments, rgb, K, native_size, limit=65_536):
     """Sample valid camera-z pixels into an orbitable right/forward/up frame."""
     if (depth.ndim != 2 or not depth.size or valid.shape != depth.shape or segments.shape != depth.shape
@@ -46,12 +55,7 @@ def backproject(depth, valid, segments, rgb, K, native_size, limit=65_536):
     if np.any(labels < 0):
         raise ValueError("PixelwisePlanarity segment IDs must be nonnegative.")
     labels[labels == 0] = -1
-    colors = rgb[v, u].copy()
-    planar = labels >= 0
-    ids, inverse = np.unique(labels[planar], return_inverse=True)
-    if len(ids):
-        palette = np.array([colorsys.hsv_to_rgb((int(i) * .618034) % 1, .8, 1) for i in ids]) * 255
-        colors[planar] = .55 * colors[planar] + .45 * palette[inverse]
+    colors = color_segments(rgb[v, u], labels, labels >= 0)
     return xyz, colors, labels
 
 

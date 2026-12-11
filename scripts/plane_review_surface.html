@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dense surface targets</title>
+<style>
+:root{color-scheme:dark;font:16px/1.45 Inter,system-ui,sans-serif;background:#111518;color:#eef2f3}
+*{box-sizing:border-box}body{margin:auto;max-width:1580px;padding:1.5rem clamp(1rem,3vw,3rem) 3rem}
+nav,.controls,.mesh-files{display:flex;align-items:center;flex-wrap:wrap;gap:.6rem 1rem}nav{justify-content:space-between}nav a:first-child{margin-right:auto}
+#meshes{border-top:1px solid #394147;margin-top:1.5rem}#mesh-list{list-style:none;padding:0}.mesh-files{margin:.5rem 0}
+h1{font-size:clamp(1.65rem,3vw,2.35rem);font-weight:600;letter-spacing:-.04em;margin:1.2rem 0}
+a{color:#a5dfd2;text-underline-offset:.22em}p{color:#bac6cb;margin:.75rem 0}
+.controls{border-block:1px solid #394147;padding:.85rem 0}label{display:flex;gap:.5rem;align-items:center}
+select,button{font:inherit;font-size:.91rem;color:inherit;background:#22282d;padding:.4rem .65rem;border:1px solid #475057;border-radius:5px}
+select{max-width:min(95vw,32rem)}button:disabled,select:disabled{opacity:.45}
+#images{display:grid;grid-template-columns:1fr 1fr;gap:1rem}figure{margin:0;min-width:0}figcaption{margin:.6rem 0}
+img{width:100%;height:auto;display:block}iframe{width:100%;height:76vh;min-height:370px;border:0}
+[hidden],#message:empty,#counts:empty{display:none!important}
+@media(max-width:700px){#images{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<nav><a href="/">← Scene dashboard</a><a id="compare" href="/camera/">Compare model priors</a><a href="#meshes">Meshes</a></nav>
+<h1>Dense surface targets</h1>
+<div class="controls">
+<label>Training camera <select id="camera" disabled></select></label>
+<button id="prev" aria-label="Previous camera" disabled>←</button><button id="next" aria-label="Next camera" disabled>→</button>
+<label>Layer <select id="layer"><option value="planes">Accepted plane regions</option><option value="depth">Target depth</option><option value="normals">Target normals</option><option value="confidence">Target confidence</option><option value="lidar">Measured LiDAR depth</option><option value="cloud">Orbit surface in 3D</option></select></label>
+</div>
+<p id="counts"></p><p id="message" role="status">Checking saved training targets…</p>
+<main id="result" hidden>
+  <div id="images"><figure><figcaption>Photograph</figcaption><img id="photo" alt="Selected training photograph"></figure>
+    <figure><figcaption id="caption"></figcaption><img id="map" alt="Selected camera surface target"></figure></div>
+  <iframe id="cloud" title="Orbit accepted surface samples" hidden></iframe>
+  <p id="legend"></p>
+</main>
+<section id="meshes" aria-labelledby="mesh-title">
+  <h2 id="mesh-title">Extracted meshes</h2>
+  <p id="mesh-status" role="status">Checking completed exports…</p><ul id="mesh-list"></ul>
+</section>
+<script>
+const el = id => document.getElementById(id), picker = el("camera"), layer = el("layer");
+const num = new Intl.NumberFormat(), pct = new Intl.NumberFormat(undefined,{style:"percent",maximumFractionDigits:1});
+const query = new URLSearchParams(location.search);
+if ([...layer.options].some(o=>o.value===query.get("layer"))) layer.value = query.get("layer");
+let items = [], selected = query.get("camera"), key = "", version = 0;
+const labels = {
+  planes: "Color identifies accepted planes within this camera. The photograph is untouched outside those regions.",
+  normals: "RGB encodes the camera-space normal. Black marks pixels without a valid normal.",
+  confidence: "Black is unobserved. Higher training weights appear brighter, with white at weight 1.",
+  cloud: "Orbit the accepted depth samples. Plane IDs apply to this camera. Hide unassigned points to isolate planar surfaces."
+};
+async function display() {
+  const i = picker.selectedIndex, view = items[i], kind = layer.value;
+  el("prev").disabled=i<1; el("next").disabled=i<0||i===items.length-1;
+  if (!view) {
+    ++version; key=""; el("result").hidden=true; el("cloud").removeAttribute("src"); el("counts").textContent="";
+    el("message").textContent=selected ? "Waiting for the target for " + selected + "." : "Waiting for the first accepted camera target.";
+    return;
+  }
+  const id = view.id + view.version + kind;
+  if (id===key) return;
+  key=id; const generation=++version;
+  selected=view.name;
+  history.replaceState(null,"","?" + new URLSearchParams({camera:selected,layer:kind}) + location.hash);
+  el("compare").href="/camera/?" + new URLSearchParams({camera:selected});
+  const api="/api/surface/" + view.id + "/", suffix="?v=" + encodeURIComponent(view.version);
+  const is3d=kind==="cloud";
+  el("result").hidden=true; el("message").textContent="Loading " + selected + "…"; el("counts").textContent="";
+  el("cloud").hidden=!is3d; el("images").hidden=is3d;
+  if (!is3d) el("cloud").removeAttribute("src");
+  try {
+    const response=await fetch(api+"summary"+suffix, {cache:"no-store"});
+    if (!response.ok) throw new Error("Could not read the saved target.");
+    const info=await response.json();
+    if (generation!==version) return;
+    if (is3d) el("cloud").src=api+kind+suffix;
+    else {
+      const photo=el("photo"), map=el("map");
+      photo.src=api+"rgb"+suffix; map.src=api+kind+suffix;
+      await Promise.all([photo.decode(),map.decode()]);
+      if (generation!==version) return;
+    }
+    el("counts").textContent = num.format(info.width)+" × "+num.format(info.height)+" pixels · "+
+      num.format(info.plane_count)+" planes · planar "+pct.format(info.planar/(info.width*info.height))+
+      " · supervised "+pct.format(info.valid/(info.width*info.height))+" · LiDAR returns "+pct.format(info.lidar/(info.width*info.height));
+    el("caption").textContent=layer.selectedOptions[0].text;
+    if (kind==="depth"||kind==="lidar") {
+      const range=kind==="depth"?info.depth_range:info.lidar_range;
+      el("legend").textContent= range ? "Near is dark and far is light. The display range is "+range.map(x=>Number(x.toPrecision(4))).join("–")+" in training coordinates (2nd–98th percentiles). Black marks missing depth." : "This camera contains no valid depths in the selected layer.";
+    } else el("legend").textContent=labels[kind];
+    el("message").textContent=""; el("result").hidden=false;
+  } catch (err) {
+    if (generation!==version) return;
+    el("message").textContent=err.message+" Checking again…"; key="";
+  }
+}
+picker.onchange=display; layer.onchange=display;
+function move(delta){picker.selectedIndex+=delta; display()}
+el("prev").onclick=()=>move(-1); el("next").onclick=()=>move(1);
+async function refresh(){
+  try{
+    const r=await fetch("/api/surface/views",{cache:"no-store"}); if(!r.ok)throw new Error();
+    const data=await r.json(), fresh=data.items;
+    if(fresh.length!==items.length||fresh.some((v,i)=>v.id!==items[i].id||v.version!==items[i].version)){
+      items=fresh; picker.replaceChildren(...items.map(v=>new Option(v.name,v.id)));
+      picker.selectedIndex=selected?items.findIndex(v=>v.name===selected):0;
+    }
+    picker.disabled=!items.length; await display();
+  }catch{el("message").textContent="Reconnecting to the scene dashboard…"; key="";}
+  setTimeout(refresh,5000);
+}
+async function refreshMeshes(){
+  try {
+    const response = await fetch("/api/surface/meshes", {cache:"no-store"});
+    if (!response.ok) throw new Error();
+    const meshes = await response.json();
+    const list = el("mesh-list"), signature = JSON.stringify(meshes);
+    if (list.dataset.signature !== signature) {
+      list.replaceChildren(...meshes.map(mesh => {
+        const row = document.createElement("li"); row.className = "mesh-files";
+        const stats = document.createElement("span");
+        stats.textContent = "Update " + num.format(mesh.update);
+        if (Number.isSafeInteger(mesh.triangles)) stats.textContent += " · " + num.format(mesh.triangles) + " triangles";
+        row.append(stats);
+        for (const [file, label] of [["mesh.ply", "Download PLY (" + num.format(Math.ceil(mesh.bytes / 1048576)) + " MiB)"], ["report.json", "Extraction report"]]) {
+          const link = document.createElement("a");
+          link.href = "/api/surface/meshes/" + mesh.update + "/" + file;
+          link.textContent = label; row.append(link);
+        }
+        return row;
+      }));
+      list.dataset.signature = signature;
+    }
+    el("mesh-status").textContent = meshes.length ? "" : "Waiting for the first completed mesh extraction.";
+  } catch {
+    el("mesh-status").textContent = "Checking mesh exports again…";
+  }
+  setTimeout(refreshMeshes, 10000);
+}
+refresh(); refreshMeshes();
+</script>
+</body></html>
