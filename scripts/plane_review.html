@@ -53,6 +53,7 @@
 <body>
   <header>
     <h1>Plane review</h1>
+    <a id="home" class="cloud-link" href="/" hidden>All priors</a>
     <a id="cloud" class="cloud-link" hidden>Explore 3D planes ↗</a>
   </header>
   <div id="toolbar" class="toolbar" hidden>
@@ -95,6 +96,7 @@
     (() => {
       "use strict";
       const el = id => document.getElementById(id);
+      if (["/camera", "/camera/"].includes(location.pathname)) el("home").hidden = false;
       const data = window.PLANE_REVIEW;
       if (!data || !Array.isArray(data.frames)) {
         el("notice").textContent = "Review data could not be loaded. Open the gallery from its exported directory.";

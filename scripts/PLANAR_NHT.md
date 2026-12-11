@@ -229,11 +229,13 @@ bash scripts/run_orange4f_stage.sh train 0
 #### View the priors
 
 Start the viewer in a separate A100 terminal at any time, even before starting
-the masks stage. Open either URL printed by the server immediately. The page
-shows map counts during preparation. The camera URL switches automatically
-when the masks stage publishes `review/index.html`. The 3D URL opens the
-cloud when the geometry stage publishes `review/cloud.html`. An open camera
-gallery also refreshes to show the geometry overlays. The URLs use the server
+the masks stage. Open the dashboard URL printed by the server. Select a single
+prior to browse the completed camera views as the exporter writes each map.
+SAM 3, PixelwisePlanarity, MoGe-3 depth and MoGe-3 normals each have their own
+page. The dashboard also links to the side-by-side camera comparison, the
+projected LiDAR plane overlay and the interactive 3D viewer. The comparison
+appears after the masks gallery is published and updates after geometry.
+The LiDAR pages open when the fitted gallery is published. The URL uses the server
 address from the SSH session. Use `--public-host` if your browser
 reaches the A100 through a different address.
 

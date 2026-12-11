@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Plane prior</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.5 Inter, system-ui, sans-serif; color: #eef2f3; background: #111518; }
+    * { box-sizing: border-box; }
+    body { max-width: 1560px; margin: auto; padding: 24px clamp(15px, 3vw, 48px) 48px; }
+    nav, .camera, .related { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+    nav { justify-content: space-between; }
+    a { color: #a5dfd2; text-underline-offset: .22em; }
+    h1 { font-size: clamp(1.65rem, 3vw, 2.25rem); font-weight: 600; letter-spacing: -.04em; margin: 16px 0; }
+    .camera { border-block: 1px solid #394147; padding: 14px 0; gap: 8px; }
+    button, select { font: inherit; font-size: .9rem; padding: 7px 12px; border: 1px solid #475057; border-radius: 5px; background: #22282d; color: inherit; }
+    select { flex: 1; min-width: 7rem; max-width: 37rem; }
+    button:enabled, select:enabled { cursor: pointer; }
+    button:disabled, select:disabled { opacity: .42; }
+    :focus-visible { outline: 2px solid #8edbcb; outline-offset: 3px; }
+    #position { margin-left: 5px; font-variant-numeric: tabular-nums; }
+    #position, #connection, #empty, .legend, .related span, .asset-status { color: #b5c1c8; font-size: .88rem; }
+    #panels { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 16px; margin-top: 18px; }
+    figure { margin: 0; min-width: 0; }
+    figcaption { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 3px 8px; margin-bottom: 7px; }
+    .surface { border: 1px solid #384047; border-radius: 5px; background: #090c0e; overflow: hidden; }
+    .surface img { display: block; width: 100%; height: auto; }
+    .asset-status { padding: 14px; margin: 0; }
+    .asset-status button { margin-left: 8px; }
+    #prompts { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0 0; color: #c6d0d5; font-size: .82rem; }
+    #prompts span { display: inline-flex; align-items: center; gap: 5px; }
+    #prompts i { display: inline-block; width: .68rem; height: .68rem; border-radius: 50%; }
+    .related { margin-top: 20px; justify-content: flex-start; }
+    [hidden], #connection:empty { display: none !important; }
+    @media (max-width: 720px) {
+      #panels { grid-template-columns: 1fr; }
+      .camera label { flex-basis: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <nav aria-label="Gallery navigation"><a href="/">← All priors</a><a href="/camera/">Camera comparison ↗</a></nav>
+  <h1 id="title">Plane prior</h1>
+  <div class="camera">
+    <label for="camera">Training camera</label>
+    <button id="prev" type="button" aria-label="Previous camera" title="Previous camera (←)" disabled>←</button>
+    <select id="camera" disabled></select>
+    <button id="next" type="button" aria-label="Next camera" title="Next camera (→)" disabled>→</button>
+    <span id="position"></span>
+  </div>
+  <p id="empty" role="status">Checking available views…</p>
+  <p id="connection" role="status"></p>
+  <main id="panels" hidden>
+    <figure><figcaption>Original RGB</figcaption><div id="rgb" class="surface"></div></figure>
+    <figure><figcaption><span id="caption"></span><span id="legend" class="legend"></span></figcaption><div id="prior" class="surface"></div><div id="prompts" aria-label="SAM 3 mask colors" hidden></div></figure>
+  </main>
+  <nav id="related" class="related" aria-label="Other priors for this camera" hidden></nav>
+  <script>
+    (() => {
+      "use strict";
+      const layers = {
+        sam3: ["SAM 3 masks", "Text-prompt mask overlay"],
+        pixelwise: ["PixelwisePlanarity masks", "Colors distinguish geometric patches in this view"],
+        depth: ["MoGe-3 depth", "Farther is lighter. Black pixels are invalid."],
+        normals: ["MoGe-3 normals", "RGB encodes camera-space X, Y, Z. Black pixels are invalid."],
+        lidar: ["Fitted LiDAR planes", "Colors identify 3D planes projected into this view"]
+      };
+      const layer = location.pathname.split("/")[2];
+      if (!Object.hasOwn(layers, layer)) return;
+      const [title, legend] = layers[layer], api = "/api/prior/" + layer;
+      const el = id => document.getElementById(id);
+      const picker = el("camera"), count = new Intl.NumberFormat();
+      el("title").textContent = title;
+      el("caption").textContent = title;
+      el("legend").textContent = legend;
+      document.title = title + " · Plane priors";
+      let items = [], selection = "", requested = new URL(location.href).searchParams.get("camera");
+      let planned = null, complete = false;
+
+      function loadImage(kind, view) {
+        const target = el(kind), img = new Image(), status = document.createElement("p");
+        status.className = "asset-status";
+        status.textContent = "Loading…";
+        target.replaceChildren(img, status);
+        img.hidden = true;
+        img.alt = (kind === "rgb" ? "Original RGB" : title) + " for " + view.name;
+        img.onload = () => { img.hidden = false; status.hidden = true; };
+        img.onerror = () => {
+          status.textContent = "Image unavailable.";
+          const retry = document.createElement("button");
+          retry.type = "button";
+          retry.textContent = "Retry";
+          retry.onclick = () => loadImage(kind, view);
+          status.append(retry);
+        };
+        img.src = api + "/" + encodeURIComponent(view.id) + "/" + kind;
+      }
+
+      function show(index) {
+        const view = items[index];
+        el("prev").disabled = index <= 0;
+        el("next").disabled = index >= items.length - 1;
+        let total = count.format(items.length);
+        if (planned && planned > items.length) total += " of " + count.format(planned);
+        el("position").textContent = (view ? "View " + count.format(index + 1) + " · " : "") + total + " available";
+        el("empty").hidden = Boolean(view);
+        el("panels").hidden = el("related").hidden = !view;
+        if (!view) {
+          selection = "";
+          picker.selectedIndex = -1;
+          if (complete) {
+            el("empty").textContent = requested ? "No published view for " + requested + ". Choose another camera." : "No views were exported.";
+          } else {
+            el("empty").textContent = requested ? "Waiting for camera " + requested + "." :
+              (layer === "lidar" ? "Waiting for the fitted plane projections." : "Waiting for the first exported view.");
+          }
+          return;
+        }
+        picker.value = view.id;
+        if (selection === view.id) return;
+        selection = view.id;
+        requested = view.name;
+        const here = new URL(location.href);
+        here.searchParams.set("camera", view.name);
+        history.replaceState(null, "", here);
+        const related = el("related"), label = document.createElement("span");
+        label.textContent = "Same camera";
+        related.replaceChildren(label);
+        for (const [key, [name]] of Object.entries(layers)) {
+          if (key === layer) continue;
+          const link = document.createElement("a");
+          link.href = "/prior/" + key + "/?" + new URLSearchParams({camera: view.name});
+          link.textContent = name;
+          related.append(link);
+        }
+        loadImage("rgb", view);
+        loadImage("prior", view);
+      }
+
+      function move(delta) {
+        const index = items.findIndex(view => view.id === selection) + delta;
+        if (index >= 0 && index < items.length) show(index);
+      }
+      picker.onchange = () => show(picker.selectedIndex);
+      el("prev").onclick = () => move(-1);
+      el("next").onclick = () => move(1);
+      document.addEventListener("keydown", event => {
+        if (event.altKey || event.ctrlKey || event.metaKey || event.target === picker) return;
+        if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+          event.preventDefault();
+          move(event.key === "ArrowLeft" ? -1 : 1);
+        }
+      });
+
+      async function refresh() {
+        try {
+          const res = await fetch(api + "/views", {cache: "no-store"});
+          if (!res.ok) throw new Error();
+          const data = await res.json(), fresh = data.items;
+          if (!Array.isArray(fresh)) throw new Error();
+          if (items.length !== fresh.length || fresh.some((v, i) => v.id !== items[i].id || v.name !== items[i].name)) {
+            items = fresh;
+            const options = document.createDocumentFragment();
+            for (const v of items) options.append(new Option(v.name, v.id));
+            picker.replaceChildren(options);
+          }
+          complete = data.complete === true;
+          planned = Number.isInteger(data.total) ? data.total : null;
+          if (layer === "sam3" && el("prompts").hidden && data.prompts?.length) {
+            for (const prompt of data.prompts) {
+              const entry = document.createElement("span"), dot = document.createElement("i");
+              dot.style.backgroundColor = "rgb(" + prompt.color.join(",") + ")";
+              entry.append(dot, prompt.name);
+              el("prompts").append(entry);
+            }
+            el("prompts").hidden = false;
+          }
+          picker.disabled = !items.length;
+          show(requested ? items.findIndex(view => view.name === requested) : (items.length ? 0 : -1));
+          el("connection").textContent = "";
+          if (complete) return;
+        } catch {
+          el("connection").textContent = "Waiting to reconnect to the prior server…";
+        }
+        setTimeout(refresh, 5000);
+      }
+      refresh();
+    })();
+  </script>
+</body>
+</html>

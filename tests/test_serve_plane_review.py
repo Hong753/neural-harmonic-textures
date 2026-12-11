@@ -57,13 +57,20 @@ class TestLiveReview(unittest.TestCase):
                         finally:
                             conn.close()
 
-                    self.assertIn(b"Preparing plane priors", fetch("/"))
+                    dashboard = fetch("/")
+                    self.assertEqual(dashboard, fetch("/index.html"))
+                    for layer in ("sam3", "pixelwise", "depth", "normals", "lidar"):
+                        self.assertIn(f'href="/prior/{layer}/"'.encode(), dashboard)
+                        self.assertTrue(fetch(f"/prior/{layer}/"))
+                        self.assertEqual(json.loads(fetch(f"/api/prior/{layer}/views"))["items"], [])
+                    self.assertIn(b"Preparing plane priors", fetch("/camera/"))
                     self.assertIn(b"Preparing plane priors", fetch("/cloud.html"))
                     self.assertFalse(json.loads(fetch("/_status.json"))["cloud_ready"])
                     self.assertFalse(directory.exists())
                     directory.mkdir()
                     (directory / "index.html").write_text("First published page")
-                    self.assertEqual(fetch("/"), b"First published page")
+                    self.assertEqual(fetch("/camera/"), b"First published page")
+                    self.assertEqual(fetch("/"), dashboard)
                     self.assertIn(b"Preparing plane priors", fetch("/cloud.html"))
                     (directory / "cloud.html").write_text("Published 3D cloud")
                     self.assertEqual(fetch("/cloud.html"), b"Published 3D cloud")

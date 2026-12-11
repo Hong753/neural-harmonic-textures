@@ -1,4 +1,4 @@
-"""Serve the fitted plane gallery and print the URLs to open on the SSH client."""
+"""Serve the live prior dashboard, individual camera layers and fitted 3D planes."""
 
 import argparse
 from functools import partial
@@ -12,6 +12,8 @@ import socket
 from threading import Lock
 from time import monotonic
 from urllib.parse import urlsplit
+
+from plane_review_layers import LayerStore, SOURCES
 
 
 DEFAULT_DIRECTORY = Path("/data/3dgs_outputs/orange4f/3dgs_finetuning/a100_nht_native120k/priors/planargs_all/review")
@@ -37,6 +39,7 @@ def model_progress(folder):
 class GalleryProgress:
     def __init__(self, directory):
         self.directory = directory
+        self.layers = LayerStore(directory.parent, directory)
         self.lock = Lock()
         self.next_scan = 0.0
         self.data = None
@@ -66,35 +69,63 @@ class ReviewHandler(SimpleHTTPRequestHandler):
         self.progress = progress
         super().__init__(*args, directory=str(progress.directory), **kwargs)
 
-    def reply(self, body, content_type):
-        self.send_response(200)
+    def reply(self, body, content_type, status=200):
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         return BytesIO(body)
 
     def log_request(self, code="-", size="-"):
-        if code != 200 or urlsplit(self.path).path != "/_status.json":
+        path = urlsplit(self.path).path
+        if code != 200 or (path != "/_status.json" and not path.endswith("/views")):
             super().log_request(code, size)
 
     def end_headers(self):
-        if urlsplit(self.path).path in ("/", "/index.html", "/cloud.html", "/review-data.js", "/_status.json"):
+        path = urlsplit(self.path).path
+        if path in ("/", "/index.html", "/camera", "/camera/", "/cloud.html", "/review-data.js", "/_status.json") or path.startswith(("/prior/", "/api/prior/")):
             self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
+    def layer_api(self, parts):
+        if len(parts) >= 2 and parts[0] in SOURCES:
+            try:
+                if parts[1:] == ["views"]:
+                    data = self.progress.layers.inventory(parts[0])
+                    return self.reply(json.dumps(data).encode(), "application/json")
+                if (len(parts) == 3 and parts[2] in ("rgb", "prior") and len(parts[1]) == 64
+                        and all(c in "0123456789abcdef" for c in parts[1])):
+                    body, mime = self.progress.layers.asset(*parts)
+                    return self.reply(body, mime)
+            except FileNotFoundError:
+                pass
+            except (ValueError, KeyError, OSError) as exc:
+                self.log_error("Could not read prior: %s", exc)
+                return self.reply(b'{"error":"Could not read this prior."}', "application/json", 422)
+        return self.reply(b'{"error":"View unavailable."}', "application/json", 404)
+
     def send_head(self):
         path = urlsplit(self.path).path
+        if path in ("/", "/index.html"):
+            return self.reply((TEMPLATES / "plane_review_home.html").read_bytes(), "text/html; charset=utf-8")
         if path == "/_status.json":
             return self.reply(json.dumps(self.progress.snapshot()).encode(), "application/json")
-        if path in ("/", "/index.html", "/cloud.html"):
+        parts = path.strip("/").split("/")
+        if parts[:2] == ["api", "prior"]:
+            return self.layer_api(parts[2:])
+        if len(parts) == 2 and parts[0] == "prior" and parts[1] in SOURCES:
+            return self.reply((TEMPLATES / "plane_review_layer.html").read_bytes(), "text/html; charset=utf-8")
+        if path in ("/camera", "/camera/", "/cloud.html"):
             directory = self.progress.directory
             page = "cloud.html" if path == "/cloud.html" else "index.html"
             if not (directory / page).is_file():
                 return self.reply((TEMPLATES / "plane_review_wait.html").read_bytes(), "text/html; charset=utf-8")
-            if page == "index.html" and (directory / ".nht-plane-review").is_file():
-                # Earlier generated galleries have the same data but lack the live refresh script.
-                return self.reply((TEMPLATES / "plane_review.html").read_bytes(), "text/html; charset=utf-8")
-        if path in ("/index.html", "/cloud.html", "/review-data.js"):
+            if page == "index.html":
+                template = (TEMPLATES / "plane_review.html" if (directory / ".nht-plane-review").is_file()
+                            else directory / page)
+                html = template.read_bytes().replace(b"<head>", b'<head><base href="/">', 1)
+                return self.reply(html, "text/html; charset=utf-8")
+        if path in ("/cloud.html", "/review-data.js"):
             del self.headers["If-Modified-Since"]
         return super().send_head()
 
@@ -134,8 +165,7 @@ def main():
         listener = ThreadingHTTPServer(("0.0.0.0", args.port), handler)
     with listener:
         url = f"http://{host}:{listener.server_port}"
-        print(f"Camera priors: {url}/", flush=True)
-        print(f"3D planes: {url}/cloud.html", flush=True)
+        print(f"Open prior dashboard: {url}/", flush=True)
         print(f"Serving {directory}", flush=True)
         try:
             listener.serve_forever()

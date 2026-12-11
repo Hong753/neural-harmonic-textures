@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Plane priors</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.45 Inter, system-ui, sans-serif; color: #eef2f3; background: #111518; }
+    * { box-sizing: border-box; }
+    body { max-width: 940px; margin: auto; padding: clamp(25px, 6vh, 65px) clamp(16px, 4vw, 40px); }
+    header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 22px; }
+    h1 { margin: 0; font-weight: 610; letter-spacing: -.04em; font-size: clamp(1.9rem, 5vw, 2.65rem); }
+    #total, #connection { color: #b6c1c5; }
+    nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    a { position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
+        min-width: 0; padding: 17px 38px 17px 19px; border: 1px solid #364046; border-radius: 7px;
+        color: inherit; text-decoration: none; background: #1b2125; }
+    a:first-child { grid-column: 1 / -1; }
+    a:hover, a:focus-visible { border-color: #8bc7b8; background: #20292d; }
+    a:focus-visible { outline: 2px solid #a3e1cf; outline-offset: 2px; }
+    a::after { content: "→"; position: absolute; right: 15px; top: 16px; color: #95a8ad; }
+    strong { font-weight: 610; font-size: 1.07rem; }
+    .desc { font-size: .9rem; color: #bdc9ce; }
+    .status { font-variant-numeric: tabular-nums; font-size: .82rem; margin-top: 6px; color: #adb9bf; }
+    .status[data-available="true"] { color: #9dddc9; }
+    #connection:empty { display: none; }
+    @media (max-width: 580px) { nav { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header><h1>Plane priors</h1><span id="total"></span></header>
+    <nav aria-label="Prior viewers">
+      <a href="/camera/"><strong>Camera comparison</strong>
+        <span class="desc">Compare the priors against the same RGB photograph.</span>
+        <span class="status" data-stage="gallery">Checking gallery…</span></a>
+      <a href="/prior/sam3/"><strong>SAM 3 masks</strong>
+        <span class="desc">Regions proposed for walls, windows, tables, and other prompts.</span>
+        <span class="status" data-stage="sam3">Checking views…</span></a>
+      <a href="/prior/pixelwise/"><strong>PixelwisePlanarity masks</strong>
+        <span class="desc">Planar regions identified from image geometry.</span>
+        <span class="status" data-stage="pixelwise">Checking views…</span></a>
+      <a href="/prior/depth/"><strong>MoGe-3 depth</strong>
+        <span class="desc">Predicted depth along the camera axis.</span>
+        <span class="status" data-stage="moge3">Checking views…</span></a>
+      <a href="/prior/normals/"><strong>MoGe-3 normals</strong>
+        <span class="desc">Predicted surface orientations in camera coordinates.</span>
+        <span class="status" data-stage="moge3">Checking views…</span></a>
+      <a href="/prior/lidar/"><strong>Projected LiDAR planes</strong>
+        <span class="desc">Fitted plane IDs overlaid on each photograph.</span>
+        <span class="status" data-stage="cloud">Checking projections…</span></a>
+      <a href="/cloud.html"><strong>Interactive 3D planes</strong>
+        <span class="desc">Rotate the LiDAR cloud and isolate individual planes.</span>
+        <span class="status" data-stage="cloud">Checking 3D viewer…</span></a>
+    </nav>
+    <p id="connection" role="status"></p>
+    <noscript>Open a viewer above. Enable JavaScript to see live preparation progress.</noscript>
+  </main>
+  <script>
+    const number = new Intl.NumberFormat();
+    const connection = document.getElementById("connection");
+    async function updateProgress() {
+      try {
+        const response = await fetch("/_status.json", {cache: "no-store"});
+        if (!response.ok) throw new Error();
+        const state = await response.json();
+        const total = state.total_views;
+        const known = Number.isInteger(total) && total > 0;
+        document.getElementById("total").textContent = known ? number.format(total) + " training views" : "";
+        for (const label of document.querySelectorAll("[data-stage]")) {
+          const stage = state.stages[label.dataset.stage];
+          if (Number.isInteger(stage.count)) {
+            const count = number.format(stage.count);
+            const counts = (known ? count + " / " + number.format(total) : count) + " views";
+            let status = "Waiting for views";
+            if (stage.complete) status = "Ready · " + counts;
+            else if (stage.count > 0) status = counts + " available";
+            label.textContent = status;
+          } else {
+            label.textContent = stage.complete ? "Ready" : "Waiting for publication";
+          }
+          label.dataset.available = String(stage.complete || stage.count > 0);
+        }
+        connection.textContent = "";
+      } catch {
+        connection.textContent = "Reconnecting to the gallery server…";
+      }
+      setTimeout(updateProgress, 5000);
+    }
+    updateProgress();
+  </script>
+</body>
+</html>
