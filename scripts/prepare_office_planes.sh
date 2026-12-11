@@ -58,9 +58,14 @@ if [[ -n "${MOGE_CHECKPOINT:-}" ]]; then moge_args+=(--model "$MOGE_CHECKPOINT")
 
 setup_model() {
     local model="$1" package="$2" env_name="nht-$1"
-    if ! conda run -n "$env_name" python -c "import $package" >/dev/null 2>&1; then
-        bash scripts/setup_nht_plane_model.sh "$model"
-    fi
+    # Concurrent scene runs share the model environments. Release the setup
+    # lock before either process starts inference on its own GPU.
+    (
+        flock -x 9
+        if ! conda run -n "$env_name" python -c "import $package" >/dev/null 2>&1; then
+            bash scripts/setup_nht_plane_model.sh "$model"
+        fi
+    ) 9<scripts/setup_nht_plane_model.sh
     nht_conda_activate "$env_name"
 }
 

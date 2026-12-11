@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 from plane_review_layers import LayerStore, SOURCES
 
 
-DEFAULT_DIRECTORY = Path("/data/3dgs_outputs/orange4f/3dgs_finetuning/a100_nht_native120k/priors/planargs_all/review")
+SCENE_PORTS = {"orange4f": 8097, "orange_office": 8098}
+OUTPUTS = Path("/data/3dgs_outputs")
 TEMPLATES = Path(__file__).resolve().parent
 
 
@@ -148,21 +149,24 @@ def server_ip():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--directory", type=Path, default=DEFAULT_DIRECTORY)
-    parser.add_argument("--port", type=int, default=8097)
+    parser.add_argument("--scene", choices=SCENE_PORTS, default="orange4f")
+    parser.add_argument("--directory", type=Path, help="Override the scene review directory")
+    parser.add_argument("--port", type=int, help="Override the scene dashboard port")
     parser.add_argument("--public-host", help="Address your browser uses to reach the server, e.g. behind NAT")
     args = parser.parse_args()
     host = args.public_host or server_ip()
-    directory = args.directory.expanduser().resolve()
+    port = SCENE_PORTS[args.scene] if args.port is None else args.port
+    scene_run = OUTPUTS / args.scene / "3dgs_finetuning/a100_nht_native120k"
+    directory = (args.directory or scene_run / "priors/planargs_all/review").expanduser().resolve()
     handler = partial(ReviewHandler, progress=GalleryProgress(directory))
     if ":" in host:
         class IPv6Server(ThreadingHTTPServer):
             address_family = socket.AF_INET6
 
-        listener = IPv6Server(("::", args.port), handler)
+        listener = IPv6Server(("::", port), handler)
         host = "[" + host.strip("[]").replace("%", "%25") + "]"
     else:
-        listener = ThreadingHTTPServer(("0.0.0.0", args.port), handler)
+        listener = ThreadingHTTPServer(("0.0.0.0", port), handler)
     with listener:
         url = f"http://{host}:{listener.server_port}"
         print(f"Open prior dashboard: {url}/", flush=True)

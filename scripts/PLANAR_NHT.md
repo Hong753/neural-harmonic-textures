@@ -246,6 +246,39 @@ cd ~/neural-harmonic-textures &&
 python scripts/serve_plane_review.py
 ```
 
+### Orange Office on A100 GPU 1
+
+Run this in a second A100 terminal alongside Orange4F on GPU 0. SAM 3,
+PixelwisePlanarity, and MoGe-3 process every training view from
+`/data/colmap_scenes/orange_office`. NHT starts from every native LiDAR
+point in the office COLMAP model and runs for 120,000 updates.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+export CUDA_VISIBLE_DEVICES=1 &&
+bash scripts/run_orange_office_stage.sh masks 1 &&
+bash scripts/run_orange_office_stage.sh geometry 1 &&
+bash scripts/run_orange_office_stage.sh train 1
+```
+
+The Office output root is
+`/data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/`.
+The priors and gallery are in `priors/planargs_all/`. Checkpoints, renders,
+and training logs are in `planar-moge_all/`.
+
+Start the Office dashboard in another terminal at any time. It prints the
+Office URL on port 8098. The Orange4F dashboard uses port 8097.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+python scripts/serve_plane_review.py --scene orange_office
+```
+
 ### Train a LiDAR-only comparison on Orange Office
 
 ```bash
