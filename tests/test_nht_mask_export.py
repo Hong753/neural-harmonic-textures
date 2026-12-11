@@ -1,0 +1,86 @@
+"""Exercise SAM 3 prompt overlap and cached mask previews with no network or GPU."""
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import prepare_nht_plane_evidence as evidence
+
+
+class TestMaskExport(unittest.TestCase):
+    def test_prompt_scores_and_overlaps_keep_distinct_instances(self):
+        full = torch.ones(2, 4, dtype=torch.bool)
+        left, right = full.clone(), full.clone()
+        left[:, 2:], right[:, :2] = False, False
+
+        class Processor:
+            def set_image(self, image):
+                return {}
+
+            def set_text_prompt(self, *, prompt, state):
+                self.assert_fresh(state)
+                options = {"wall": ([left, right], [.7, .9]), "floor": ([full], [.8]),
+                           "ceiling": ([], [])}
+                masks, scores = options[prompt]
+                state["masks"] = (torch.stack(masks)[:, None] if masks else torch.zeros(0, 1, 2, 4))
+                state["scores"] = torch.tensor(scores)
+                return state
+
+            def assert_fresh(self, state):
+                assert not state, "previous prompt masks retained"
+
+            def reset_all_prompts(self, state):
+                state.clear()
+
+        actual = evidence.sam3_segments(Processor(), np.zeros((2, 4, 3), np.uint8), evidence.LAYOUT_PROMPTS)
+        self.assertEqual(set(actual), {"segments", "segment_prompt_ids", "segment_scores"})
+        np.testing.assert_array_equal(actual["segments"], [[2, 2, 1, 1]] * 2)
+        np.testing.assert_array_equal(actual["segment_prompt_ids"], [0, 1, 2])
+        np.testing.assert_allclose(actual["segment_scores"], [0., .9, .8])
+
+    def test_export_cache_and_overlays_without_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            scene, out = base / "scene", base / "cache"
+            name = "sub/01.jpg"
+            image_path = scene / "images" / name
+            image_path.parent.mkdir(parents=True)
+            Image.new("RGB", (80, 40), (23, 34, 45)).save(image_path)
+            labels = np.zeros((40, 80), np.int32)
+            labels[10:30, 8:78] = 1
+            frame = {"segments": labels, "segment_prompt_ids": np.array([0, 1], dtype=np.int32),
+                     "segment_scores": np.array([0, .9], np.float32)}
+            with (patch.object(evidence, "select_inputs", return_value=([(name, image_path, np.eye(3))], "digest")),
+                  patch.object(evidence, "load_sam3_backend", return_value=lambda *_: frame) as load):
+                for _ in range(2):
+                    evidence.export(scene, out, "sam3", "facebook/sam3", 1, 1024, None, "cpu")
+                load.assert_called_once()
+                with self.assertRaisesRegex(ValueError, "Different inputs or settings"):
+                    evidence.export(scene, out, "sam3", "facebook/sam3", 1, 1024, None, "cpu", prompts=["table"])
+            manifest = json.loads((out / "manifest.json").read_text())
+            self.assertNotIn("depth_convention", manifest)
+            self.assertEqual(manifest["prompts"], list(evidence.LAYOUT_PROMPTS))
+            with np.load(out / (name + ".npz")) as result:
+                np.testing.assert_array_equal(result["segments"], labels)
+            for backend in ("sam3", "pixelwise-planarity"):
+                manifest["backend"] = backend
+                if backend == "pixelwise-planarity":
+                    np.savez(out / (name + ".npz"), segments=labels, valid=labels.astype(bool))
+                (out / "manifest.json").write_text(json.dumps(manifest))
+                evidence.save_previews(out)
+                with Image.open(out / "previews" / (name + ".jpg")) as preview:
+                    self.assertEqual(preview.size, (80, 40))
+                    pixels = np.asarray(preview, dtype=float)
+                    self.assertGreater(np.linalg.norm(pixels[16, 16] - pixels[3, 3]), 30.)
+
+
+if __name__ == "__main__":
+    unittest.main()

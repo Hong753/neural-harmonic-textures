@@ -1,6 +1,7 @@
 """Export calibrated monocular evidence on a deterministic subset of NHT training images."""
 
 import argparse
+import colorsys
 import fcntl
 import hashlib
 import json
@@ -9,7 +10,7 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from tqdm import tqdm
 
 from nht_trajectory_dataset import _cameras, _registered_images
@@ -18,7 +19,9 @@ from nht_trajectory_dataset import _cameras, _registered_images
 MODELS = {
     "moge3": "microsoft/moge-3-vitg",
     "pixelwise-planarity": "alpayozkan/pxwplanar-moge2-planarity",
+    "sam3": "facebook/sam3",
 }
+LAYOUT_PROMPTS = ("wall", "floor", "ceiling")
 
 
 def select_inputs(source, views):
@@ -95,6 +98,61 @@ def load_backend(backend, model_name, device):
     return predict
 
 
+def sam3_segments(processor, rgb, prompts):
+    """Resolve overlaps using detection scores while streaming masks one at a time."""
+    state = processor.set_image(Image.fromarray(rgb))
+    labels = np.zeros(rgb.shape[:2], dtype=np.int32)
+    best = np.full(labels.shape, -1., dtype=np.float32)
+    prompt_ids, scores = [0], [0.]
+    for prompt_id, prompt in enumerate(prompts, start=1):
+        result = processor.set_text_prompt(prompt=prompt, state=state)
+        masks = result["masks"]
+        det_scores = result["scores"].detach().float().cpu().numpy().reshape(-1)
+        if tuple(masks.shape) != (len(det_scores), 1, *labels.shape) or not np.isfinite(det_scores).all():
+            raise ValueError("SAM 3 returned unexpected mask dimensions or invalid scores")
+        for i, score in enumerate(det_scores):
+            occupied = masks[i, 0].detach().cpu().numpy().astype(bool, copy=False)
+            use = occupied & (score > best)
+            if np.any(use):
+                labels[use] = len(scores)
+                best[use] = score
+                prompt_ids.append(prompt_id)
+                scores.append(score)
+        del masks
+        processor.reset_all_prompts(state)
+
+    # A later, higher-scoring mask can fully occlude an earlier proposal.
+    active = np.flatnonzero(np.bincount(labels.ravel(), minlength=len(scores))[1:]) + 1
+    kept = np.r_[0, active]
+    remap = np.zeros(len(scores), np.int32)
+    remap[kept] = np.arange(len(kept))
+    return {"segments": remap[labels], "segment_scores": np.asarray(scores, np.float32)[kept],
+            "segment_prompt_ids": np.asarray(prompt_ids, np.int32)[kept]}
+
+
+def load_sam3_backend(model_name, device, prompts, threshold):
+    import torch
+    from sam3.model_builder import build_sam3_image_model
+    from sam3.model.sam3_image_processor import Sam3Processor
+
+    checkpoint = None if model_name == MODELS["sam3"] else str(Path(model_name).expanduser().resolve(strict=True))
+    target = torch.device(device)
+    if target.type not in ("cuda", "cpu"):
+        raise ValueError("SAM 3 requires a CUDA or CPU device")
+    if target.type == "cuda" and target.index is not None:
+        torch.cuda.set_device(target)
+    model = build_sam3_image_model(checkpoint_path=checkpoint, load_from_HF=checkpoint is None, device=target.type)
+    processor = Sam3Processor(model, device=str(target), confidence_threshold=threshold)
+
+    @torch.inference_mode()
+    def predict(rgb, _fov_x, _tokens):
+        with torch.autocast(target.type, dtype=torch.bfloat16,
+                            enabled=target.type == "cuda" and torch.cuda.is_bf16_supported()):
+            return sam3_segments(processor, rgb, prompts)
+
+    return predict
+
+
 def write_atomic(path, write):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
@@ -108,7 +166,51 @@ def write_atomic(path, write):
             tmp.unlink(missing_ok=True)
 
 
-def export(source, output, backend, model, views, max_side, tokens, device):
+def save_previews(output):
+    """Render RGB overlays from a completed mask cache without importing a model."""
+    spec = json.loads((output / "manifest.json").read_text())
+    if spec["backend"] not in ("pixelwise-planarity", "sam3"):
+        raise ValueError("Previews require a cache containing plane or layout segments")
+    source = Path(spec["source_scene"]) / "images"
+    prompts = spec.get("prompts", [])
+    for name in tqdm(spec["images"], desc="Mask previews", unit="view"):
+        if Path(name).is_absolute() or ".." in Path(name).parts:
+            raise ValueError(f"Invalid relative path in manifest: {name!r}")
+        with Image.open(source / name) as image, np.load(output / (name + ".npz"), allow_pickle=False) as frame:
+            rgb = image.convert("RGB")
+            rgb.thumbnail((900, 900))
+            segments = frame["segments"]
+            if segments.ndim != 2 or segments.dtype.kind not in "iu" or np.any(segments < 0):
+                raise ValueError(f"Expected nonnegative HxW integer segments for {name}")
+            labels = np.asarray(Image.fromarray(segments.astype(np.int32)).resize(rgb.size, Image.Resampling.NEAREST))
+            ids, inv, counts = np.unique(labels, return_inverse=True, return_counts=True)
+            colors = np.array([colorsys.hsv_to_rgb((int(i) * .618034) % 1, .8, 1)
+                               for i in ids], dtype=np.float32) * 255
+            base = np.array(rgb, dtype=np.uint8)
+            mask = labels > 0
+            base[mask] = .55 * base[mask] + .45 * colors[inv.reshape(labels.shape)[mask]]
+            boundary = np.zeros_like(mask)
+            boundary[:, 1:] |= labels[:, 1:] != labels[:, :-1]
+            boundary[1:] |= labels[1:] != labels[:-1]
+            base[boundary & mask] = 255
+            overlay = Image.fromarray(base)
+            if "segment_prompt_ids" in frame:
+                prompt_ids = frame["segment_prompt_ids"]
+                draw = ImageDraw.Draw(overlay)
+                for j in np.argsort(-counts)[:12]:
+                    if ids[j] == 0 or counts[j] < 64:
+                        continue
+                    y, x = np.nonzero(labels == ids[j])
+                    k = len(y) // 2
+                    title = prompts[int(prompt_ids[ids[j]]) - 1]
+                    draw.text((int(x[k]), int(y[k])), title, fill="white", stroke_width=2, stroke_fill="black")
+            target = output / "previews" / (name + ".jpg")
+            write_atomic(target, lambda f: overlay.save(f, format="JPEG", quality=85))
+    print(f"RGB mask overlays: {output / 'previews'}", flush=True)
+
+
+def export(source, output, backend, model, views, max_side, tokens, device, *,
+           prompts=LAYOUT_PROMPTS, threshold=.5, previews=False):
     source, output = source.expanduser().resolve(), output.expanduser().resolve()
     if output.is_relative_to(source):
         raise ValueError("Choose an output directory outside the input scene")
@@ -117,6 +219,15 @@ def export(source, output, backend, model, views, max_side, tokens, device):
             "depth_convention": "camera_z_metres", "backend": backend, "model": model,
             "test_every": 8, "num_tokens": tokens, "max_side": max_side, "inputs_sha256": digest,
             "images": [name for name, _, _ in inputs]}
+    if backend == "sam3":
+        spec.pop("depth_convention")
+        spec.pop("num_tokens")
+        spec.update(prompts=list(prompts), score_threshold=threshold)
+        if model != MODELS["sam3"]:
+            checkpoint = Path(model).expanduser().resolve(strict=True)
+            with checkpoint.open("rb") as stream:
+                spec["checkpoint_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+            model = spec["model"] = str(checkpoint)
     encoded = (json.dumps(spec, indent=2) + "\n").encode()
     output.mkdir(parents=True, exist_ok=True)
     # Protect the manifest and cache identity if another export targets this directory.
@@ -138,7 +249,10 @@ def export(source, output, backend, model, views, max_side, tokens, device):
             if target.is_file():
                 continue
             if predict is None:
-                predict = load_backend(backend, model, device)
+                if backend == "sam3":
+                    predict = load_sam3_backend(model, device, prompts, threshold)
+                else:
+                    predict = load_backend(backend, model, device)
             with Image.open(path) as raw:
                 rgb = raw.convert("RGB")
                 width, height = rgb.size
@@ -152,24 +266,47 @@ def export(source, output, backend, model, views, max_side, tokens, device):
             write_atomic(target, lambda f: np.savez_compressed(f, **arrays))
         write_atomic(manifest, lambda f: f.write(encoded))
     print(f"Evidence: {manifest} ({len(inputs)} training views)", flush=True)
+    if previews:
+        save_previews(output)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--source", type=Path, required=True, help="Native pinhole COLMAP scene (binary model)")
+    ap.add_argument("--source", type=Path, help="Native pinhole COLMAP scene (binary model)")
     ap.add_argument("--output", type=Path, required=True, help="Separate cache directory for this backend")
-    ap.add_argument("--backend", choices=MODELS, required=True)
-    ap.add_argument("--model", help="HF model ID or a local checkpoint")
+    ap.add_argument("--backend", choices=MODELS)
+    ap.add_argument("--model", help="HF model ID or local checkpoint; SAM 3 uses facebook/sam3 or a local sam3.pt")
+    ap.add_argument("--prompt", action="append", help="Repeat for each SAM 3 concept (defaults: wall, floor, ceiling)")
+    ap.add_argument("--score-threshold", type=float, help="SAM 3 minimum detection confidence (default: 0.5)")
+    ap.add_argument("--previews", action="store_true", help="Write RGB overlays to OUTPUT/previews after mask export")
+    ap.add_argument("--preview-only", action="store_true", help="Generate overlays from an existing OUTPUT cache")
     ap.add_argument("--views", type=int, default=64)
     ap.add_argument("--max-side", type=int, default=1024)
     ap.add_argument("--num-tokens", type=int, help="Default: 2500 for MoGe-3, 1600 for PixelwisePlanarity")
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
+    if args.preview_only:
+        save_previews(args.output.expanduser().resolve())
+        return
+    if args.source is None or args.backend is None:
+        ap.error("Export requires --source and --backend")
+    if args.backend != "sam3" and (args.prompt is not None or args.score_threshold is not None):
+        ap.error("--prompt and --score-threshold apply only to --backend sam3")
+    if args.backend == "sam3" and args.num_tokens is not None:
+        ap.error("--backend sam3 uses its own tokenization; omit --num-tokens")
+    if args.backend == "moge3" and args.previews:
+        ap.error("MoGe-3 produces depth and normals. Mask previews require sam3 or pixelwise-planarity.")
+    threshold = args.score_threshold if args.score_threshold is not None else .5
+    if not 0 < threshold < 1:
+        ap.error("--score-threshold must be between zero and one")
+    prompts = [p.strip() for p in (args.prompt or LAYOUT_PROMPTS)]
+    if any(not p for p in prompts) or len(prompts) != len(set(prompts)):
+        ap.error("Supply distinct, nonempty prompts")
     tokens = args.num_tokens if args.num_tokens is not None else (2500 if args.backend == "moge3" else 1600)
     if min(args.views, args.max_side, tokens) <= 0:
         ap.error("--views, --max-side and --num-tokens must be positive")
     export(args.source, args.output, args.backend, args.model or MODELS[args.backend],
-           args.views, args.max_side, tokens, args.device)
+           args.views, args.max_side, tokens, args.device, prompts=prompts, threshold=threshold, previews=args.previews)
 
 
 if __name__ == "__main__":

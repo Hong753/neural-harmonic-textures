@@ -6,7 +6,86 @@ native point at initialization, and writes a separate run. Full-resolution
 RGB supervises the original fused NHT shader. The baseline and planar arms
 use the same train/validation split, update budget, and population schedule.
 
-### Train on Orange Office
+### Inspect an existing Orange Office run
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+python scripts/inspect_nht_planes.py \
+  --run /data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/planar
+```
+
+Read both the number of distinct plane IDs assigned to native rows and their
+share of the scan. The PLY preview samples up to 400,000 native points and
+blends the plane color toward gray as confidence falls. Use the RGB color
+channel or the integer `plane_id` property when viewing the PLY.
+
+### Discover missing planes from RGB and LiDAR
+
+For an office, `wall`, `floor`, and `ceiling` are the default SAM 3 text
+prompts. Each image contributes view-local mask proposals. The discovery
+stage fits planes to visible measured LiDAR inside these masks, checks
+agreement in overlapping 3D support across distinct training camera
+positions, and labels native rows within supported patches. A wall mask
+can contain a corner. Multiple geometric planes can come from one mask.
+MoGe-3 then checks depth and surface normals against the proposed geometry.
+Its predictions influence confidence. The NHT shader still learns from
+the full-resolution training photographs.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+SOURCE=/data/colmap_scenes/orange_office VIEWS=96 \
+  bash scripts/prepare_office_planes.sh 4
+```
+
+The script sets up the model environments if needed and exports evidence
+for the same 96 training images. It uses `/data/checkpoints/sam3.pt` when
+present. Supply `SAM3_CHECKPOINT` to choose another local checkpoint.
+Without a local checkpoint, the SAM 3 exporter needs Hugging Face access
+to the official weights. `MOGE_CHECKPOINT` can point to local MoGe-3
+weights. Set `WITH_PIXELWISE=1` in the same command to add class-agnostic
+plane masks for surfaces beyond the three layout prompts. Each backend
+writes its own per-image maps and manifest under
+`/data/nht_cache/orange_office/layout_96/`. The SAM 3 overlays are in
+`layout_96/sam3/previews/`. Six training photos alongside the projected
+3D labels are in `layout_96/projections/`. The fitted 3D segmentation, colored PLY, assignment counts
+and rejection diagnostics are under `layout_96/prior/`.
+
+To reuse existing model exports instead, run the following in `nht-a100`.
+Each evidence cache must correspond to the same calibrated source scene.
+Choose a fresh prior output directory. A masks-only SAM 3 cache is
+sufficient for discovery. PixelwisePlanarity maps also supply proposals.
+Passing only MoGe-3 maps supplies no instance masks for discovery.
+
+```bash
+python scripts/nht_planar_precompute.py --source /data/colmap_scenes/orange_office \
+  --evidence "$SAM3_CACHE" --evidence "$MOGE_CACHE" --discover --output "$NEW_PRIOR"
+```
+
+Inspect the accepted planes before starting the 120k run. Select a fresh
+training result directory and pass the prior explicitly.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+SOURCE=/data/colmap_scenes/orange_office \
+PLANE_PRIOR_DIR=/data/nht_cache/orange_office/layout_96/prior \
+RESULT_DIR=/data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/planar_layout \
+bash scripts/train_a100_orange4f.sh planar 4
+```
+
+The cache must match the training scan, camera geometry, native point order,
+training split and fit settings. The original `continuous` checkpoint has
+only the geometry learned by that run. A fresh `planar` run reads the new
+prior at initialization.
+
+### Train a LiDAR-only comparison on Orange Office
 
 ```bash
 source /opt/anaconda3/etc/profile.d/conda.sh &&
@@ -39,10 +118,10 @@ environment. The launcher refuses to overwrite an existing run.
 3. Each continuous split retains its native ancestor. High confidence
    suppresses the normal component of the proposed child displacement.
    Children that drift away from local measured support lose the constraint.
-   Pruning still follows opacity. During the final 12k color-only updates,
+   Parent selection uses opacity-gradient statistics. The method has no rule that allocates extra children to under-covered planar pixels. Pruning follows opacity. During the final 12k color-only updates,
    the planar loss is off.
 
-The fitter's voxel width and residual tolerance default to 0.006 and 0.0012
+The fitter adapts neighborhood radius to the local sample spacing, up to four times the base spacing. `fit_diagnostics` records local and component rejection counts. The fitter's voxel width and residual tolerance default to 0.006 and 0.0012
 times the normalized camera scene scale. Set `PLANE_VOXEL_FRACTION` and
 `PLANE_TOLERANCE_FRACTION` on the launcher to test different scan spacing
 or measurement noise. The target normal-to-tangent

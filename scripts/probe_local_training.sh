@@ -26,6 +26,8 @@ export NHT_PROBE_RESULT_FILE="$log_dir/result-path"
 extra_args=()
 if [[ "${NHT_LIDAR_PLANES:-0}" == 1 ]]; then
     extra_args+=(--lidar-planes)
+    [[ -z "${PLANE_PRIOR_DIR:-}" ]] || extra_args+=(--plane-prior-dir "$PLANE_PRIOR_DIR")
+    [[ "${DISCOVER_PLANES:-0}" != 1 ]] || extra_args+=(--discover-planes)
     [[ -z "${PLANE_VOXEL_FRACTION:-}" ]] || extra_args+=(--plane-voxel-fraction "$PLANE_VOXEL_FRACTION")
     [[ -z "${PLANE_TOLERANCE_FRACTION:-}" ]] || extra_args+=(--plane-tolerance-fraction "$PLANE_TOLERANCE_FRACTION")
     if [[ -n "${PLANE_EVIDENCE_DIRS:-}" ]]; then

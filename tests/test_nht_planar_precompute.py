@@ -1,0 +1,126 @@
+"""Exercise reusable planar priors independently of the CUDA trainer or model weights."""
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from nht_planar_precompute import build_prior, load_precomputed, precompute
+
+
+class TestPrecomputedPlanarPrior(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        source = self.root / "scene"
+        self.model = source / "sparse" / "0"
+        self.model.mkdir(parents=True)
+        for k in ("points3D", "cameras", "images"):
+            (self.model / (k + ".bin")).write_bytes(k.encode())
+        images = source / "images"
+        images.mkdir()
+        names = ["0.jpg", "1.jpg", "2.jpg"]
+        for name in names:
+            (images / name).write_bytes(name.encode())
+        coords = np.linspace(0, .2, 41)
+        x, y = np.meshgrid(coords, coords)
+        self.parser = SimpleNamespace(data_dir=str(source), test_every=8, image_names=names,
+                                      points=np.column_stack((x.ravel(), y.ravel(), np.zeros(x.size))),
+                                      transform=np.eye(4), Ks_dict={1: np.eye(3)}, imsize_dict={1: (40, 40)},
+                                      params_dict={1: np.empty(0)})
+        self.out = self.root / "prior"
+        self.fit = {"voxel_fraction": .006, "tolerance_fraction": .0012}
+
+    def load(self, **kwargs):
+        return load_precomputed(self.out, self.parser, kwargs.pop("indices", [1, 2]), 1.,
+                                **{**self.fit, **kwargs})
+
+    def make(self, **kwargs):
+        precompute(self.out, self.parser, [1, 2], 1., **self.fit,
+                   **{"discover": False, "evidence_dirs": [], **kwargs})
+
+    def cache(self, name, arrays):
+        path = self.root / name
+        path.mkdir()
+        spec = dict(images=["1.jpg", "2.jpg"], backend=name, model="weights")
+        (path / "manifest.json").write_text(json.dumps(spec))
+        for im in spec["images"]:
+            np.savez(path / (im + ".npz"), **arrays)
+        return path
+
+    def test_native_prior_summary_and_reuse(self):
+        self.make()
+        prior = self.load()
+        summary = json.loads((self.out / "planar_summary.json").read_text())
+        self.assertEqual(summary["plane_count"], 1)
+        self.assertEqual(summary["labeled_points"], sum(summary["point_counts_by_plane_id"]))
+        self.assertGreater(summary["labeled_points"], 1500)
+        self.assertEqual(len(prior["labels"]), len(self.parser.points))
+        self.assertIn("plane_id", (self.out / "plane_preview.ply").read_bytes().split(b"end_header")[0].decode())
+        with self.assertRaises(FileExistsError):
+            self.make()
+        with self.assertRaisesRegex(ValueError, "different scale or fit"):
+            self.load(tolerance_fraction=.001)
+        with self.assertRaisesRegex(ValueError, "split"):
+            self.load(indices=[2])
+        self.parser.transform[0, 3] = 1
+        with self.assertRaisesRegex(ValueError, "transform"):
+            self.load()
+        self.parser.transform[0, 3] = 0
+        self.parser.points = self.parser.points[::-1]
+        with self.assertRaisesRegex(ValueError, "point ordering"):
+            self.load()
+        self.parser.points = self.parser.points[::-1]
+        (self.model / "points3D.bin").write_bytes(b"new geometry")
+        with self.assertRaisesRegex(ValueError, "COLMAP model"):
+            self.load()
+
+    def test_sam_discovery_before_geometry_checks_and_rgb_identity(self):
+        masks = self.cache("sam3", {"segments": np.ones((2, 2), np.int32)})
+        geometry = self.cache("moge3", {"depth": np.ones((2, 2)), "normal": np.ones((2, 2, 3))})
+        stages = []
+
+        def discover(prior, parser, ids, *, evidence_dir):
+            self.assertEqual(evidence_dir, [masks, geometry])
+            stages.append("discover")
+            return {**prior, "image_discovery": {"added": 3}}
+
+        def verify(prior, parser, ids, *, evidence_dir):
+            self.assertEqual(evidence_dir, [geometry])
+            self.assertEqual(prior["image_discovery"]["added"], 3)
+            stages.append("verify")
+            return {**prior, "image_evidence": {"voting_views": 2}}
+
+        module = SimpleNamespace(discover_from_images=discover)
+        with patch.dict(sys.modules, {"nht_plane_discovery": module}), patch(
+                "nht_planar_precompute.refine_with_images", side_effect=verify):
+            self.make(discover=True, evidence_dirs=[masks, geometry])
+        self.assertEqual(stages, ["discover", "verify"])
+        prior = self.load()
+        self.assertEqual(prior["image_evidence"]["voting_views"], 2)
+        self.assertEqual(len(prior["evidence_provenance"]), 2)
+        (Path(self.parser.data_dir) / "images" / "1.jpg").write_bytes(b"new RGB")
+        with self.assertRaisesRegex(ValueError, "Training images"):
+            self.load()
+
+    def test_without_usable_masks_fails_before_writing(self):
+        with self.assertRaisesRegex(ValueError, "segments"):
+            self.make(discover=True)
+        self.assertFalse(self.out.exists())
+        with self.assertRaisesRegex(ValueError, "training split"):
+            build_prior(self.parser, [0, 1], 1., **self.fit, evidence_dirs=[], discover=False)
+        masks = self.cache("sam3", {"segments": np.ones((2, 2), np.int32)})
+        with self.assertRaisesRegex(ValueError, "masks-only"):
+            self.make(evidence_dirs=[masks])
+        self.assertFalse(self.out.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
