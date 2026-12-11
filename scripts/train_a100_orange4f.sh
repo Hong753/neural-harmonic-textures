@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Launch one member of the matched three-GPU Orange4F experiment.
+# Launch one A100 NHT experiment with a native COLMAP LiDAR cloud.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 arm="${1:-}"
-usage='Usage: bash scripts/train_a100_orange4f.sh fixed|discrete|continuous [GPU_ID]'
+usage='Usage: bash scripts/train_a100_orange4f.sh fixed|discrete|continuous|planar [GPU_ID]'
 if (( $# > 2 )); then echo "$usage" >&2; exit 2; fi
+export NHT_LIDAR_PLANES=0
 case "$arm" in
     fixed)      slot=0; export POSITION_POLICY=fixed ;;
     discrete)   slot=1; export POSITION_POLICY=fixed-split ;;
     continuous) slot=2; export POSITION_POLICY=warmup-split ;;
+    planar)     slot=0; export POSITION_POLICY=warmup-split NHT_LIDAR_PLANES=1 ;;
     *) echo "$usage" >&2; exit 2 ;;
 esac
 
@@ -29,7 +31,8 @@ fi
 export GPU="$gpu"
 
 export SOURCE="${SOURCE:-/data/colmap_scenes/orange4f}"
-out="${OUTPUT_ROOT:-/data/3dgs_outputs/orange4f/3dgs_finetuning/a100_nht_native120k}"
+scene_name="$(basename "$SOURCE")"
+out="${OUTPUT_ROOT:-/data/3dgs_outputs/$scene_name/3dgs_finetuning/a100_nht_native120k}"
 export RESULT_DIR="${RESULT_DIR:-$out/$arm}"
 unset LIDAR_PLY INIT_CAP CAP_MAX
 export COLMAP_LIDAR=1 UNCAPPED=1

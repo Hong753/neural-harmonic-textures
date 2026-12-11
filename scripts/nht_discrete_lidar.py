@@ -169,6 +169,9 @@ class LidarSplitGrowth:
                 xyz = torch.as_tensor(self.points[child_ids], device=rows.device, dtype=splats["means"].dtype)
             else:
                 xyz = self._continuous_xyz(splats, rows)
+                planar = getattr(runner, "planar_geometry", None)
+                if planar is not None:
+                    xyz = planar.tangent_children(xyz, splats["means"].index_select(0, rows), child_ids)
             child_values = {**parent_values, "means": xyz}
 
         if pruned or len(rows):

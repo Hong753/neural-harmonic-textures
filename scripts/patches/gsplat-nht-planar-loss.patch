@@ -1,0 +1,16 @@
+--- a/examples/simple_trainer_nht.py
++++ b/examples/simple_trainer_nht.py
+@@ -1409,6 +1409,13 @@
+             if cfg.scale_reg > 0.0 and not in_color_refine:
+                 loss += cfg.scale_reg * torch.exp(self.splats["scales"]).mean()
+
++            plane_loss_fn = getattr(self, "plane_loss", None)
++            if plane_loss_fn is not None and not in_color_refine:
++                plane_loss = plane_loss_fn(step)
++                if plane_loss is not None:
++                    loss = loss + plane_loss
++                    if world_rank == 0 and cfg.tb_every > 0 and step % cfg.tb_every == 0:
++                        self.writer.add_scalar("train/lidar_plane_loss", plane_loss.item(), step)
+             loss.backward()
+
+             desc = f"loss={loss.item():.3f}| "

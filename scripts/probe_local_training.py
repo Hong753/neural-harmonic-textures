@@ -143,6 +143,14 @@ def main():
                     help="Exclusive global stop for densification and MCMC noise")
     ap.add_argument("--feature-adam", choices=("gpu", "host"), default="gpu",
                     help="Device for Adam updates to the 48 per-point NHT features")
+    ap.add_argument("--lidar-planes", action="store_true",
+                    help="Fit planar LiDAR patches and use them in the continuous geometry policy")
+    ap.add_argument("--plane-voxel-fraction", type=float, default=.006,
+                    help="Plane-fit voxel width divided by the camera scene scale")
+    ap.add_argument("--plane-tolerance-fraction", type=float, default=.0012,
+                    help="Plane-fit distance tolerance divided by the camera scene scale")
+    ap.add_argument("--plane-evidence", type=Path, action="append", default=[],
+                    help="Optional train-view MoGe or plane-mask evidence directory (repeatable)")
     ap.add_argument("--scene-profile", choices=("nht", "large50", "large100"),
                     help="Position/scale learning rates; default large50 for warmup, nht otherwise")
     ap.add_argument("--result-dir", type=Path)
@@ -153,6 +161,16 @@ def main():
     args = ap.parse_args()
     split_growth = args.position_policy in ("fixed-split", "warmup-split")
     warmup = args.position_policy in ("warmup", "warmup-split")
+    if args.lidar_planes and not (args.position_policy == "warmup-split" and args.colmap_lidar
+                                  and args.uncapped and args.data_factor == 1):
+        ap.error("--lidar-planes needs the native, uncapped, full-resolution continuous LiDAR run")
+    if args.plane_evidence and not args.lidar_planes:
+        ap.error("--plane-evidence requires --lidar-planes")
+    if not 0 < args.plane_tolerance_fraction < args.plane_voxel_fraction < float("inf"):
+        ap.error("Plane distance fractions must satisfy 0 < tolerance < voxel width")
+    for directory in args.plane_evidence:
+        if not (directory / "manifest.json").is_file():
+            ap.error(f"Missing plane evidence manifest: {directory / 'manifest.json'}")
     if args.feature_adam == "host" and args.position_policy != "fixed":
         ap.error("Host feature Adam requires fixed centers and a constant population")
     if split_growth and not args.uncapped:
@@ -199,6 +217,8 @@ def main():
         subset_suffix += f"_{profile}"
     if args.feature_adam == "host":
         subset_suffix += "_hostadam"
+    if args.lidar_planes:
+        subset_suffix += "_planar"
     result = (args.result_dir or DEFAULT_OUTPUT_ROOT /
               f"nht_fused48_{cap_max if cap_max is not None else 'uncapped'}_factor{args.data_factor}_probe_"
               f"{args.variant}_{args.stop_step}{subset_suffix}").expanduser().resolve()
@@ -275,6 +295,10 @@ def main():
             return splats, optimizers
 
         def eval(self, step, stage="val"):
+            if args.lidar_planes:
+                diagnostics = self.planar_geometry.diagnostics(self.splats, self.lidar_growth.active_ids)
+                (Path(self.stats_dir) / f"planar_step{step:04d}.json").write_text(
+                    json.dumps(diagnostics, indent=2) + "\n")
             centers_fixed = not warmup or step < args.warmup_steps
             if split_growth and centers_fixed:
                 self.lidar_growth.verify(self)
@@ -399,6 +423,44 @@ def main():
         }, indent=2) + "\n")
     print(f"Training views: {len(runner.trainset)}/{len(original_trainset)}; "
           f"{args.stop_step / len(runner.trainset):.2f} passes in this probe", flush=True)
+    if args.lidar_planes:
+        from nht_lidar_planes import fit_lidar_planes
+        from nht_plane_geometry import PlanarGeometry
+        from nht_plane_preview import save_plane_preview
+
+        points = runner.parser.points
+        print(f"Segmenting planar patches in {len(points):,} native LiDAR rows.", flush=True)
+        prior = fit_lidar_planes(points, scene_scale=float(runner.scene_scale), seed=42,
+                                 voxel_fraction=args.plane_voxel_fraction,
+                                 tolerance_fraction=args.plane_tolerance_fraction)
+        if args.plane_evidence:
+            from nht_plane_image_evidence import refine_with_images
+            selected_images = np.asarray(original_trainset.indices)[train_indices]
+            prior = refine_with_images(prior, runner.parser, selected_images, evidence_dir=args.plane_evidence)
+        geometry = PlanarGeometry(prior, device=runner.splats["means"].device, native_points=points)
+        initialized = geometry.initialize_splats(runner.splats)
+        runner.planar_geometry = geometry
+        runner.plane_loss = lambda step: geometry.loss(
+            runner.splats, runner.lidar_growth.active_ids, step, args.warmup_steps,
+            cfg.max_steps - cfg.color_refine_steps)
+        np.savez(result / "lidar_planes.npz", labels=prior["labels"], confidence=prior["confidence"],
+                 planes=prior["planes"], tolerance=prior["tolerance"],
+                 colmap_to_training=runner.parser.transform)
+        save_plane_preview(result / "plane_preview.ply", points, prior, runner.parser.transform)
+        plane_summary = {
+            "source_points": runner.lidar_provenance["path"], "native_points": len(points),
+            "coordinate_frame": "normalized_training_world", "row_order": "native_colmap_point_id_sorted",
+            "plane_count": len(prior["planes"]), "labeled_points": int(np.count_nonzero(prior["labels"] >= 0)),
+            "effective_points": int(np.count_nonzero(prior["confidence"] > 0)),
+            "tolerance_training_units": float(prior["tolerance"]), "voxel_size": float(prior["voxel_size"]),
+            "fit_voxel_fraction": args.plane_voxel_fraction, "fit_tolerance_fraction": args.plane_tolerance_fraction,
+            "image_evidence": prior.get("image_evidence", []), "geometry": geometry.metadata(),
+            "initial_diagnostics": geometry.diagnostics(runner.splats, runner.lidar_growth.active_ids),
+        }
+        (result / "planar_summary.json").write_text(json.dumps(plane_summary, indent=2) + "\n")
+        print(f"LiDAR planes: {plane_summary['plane_count']:,} patches, "
+              f"{plane_summary['effective_points']:,}/{len(points):,} supported rows, "
+              f"{initialized:,} shape initializations. Preview: {result / 'plane_preview.ply'}", flush=True)
     original_valset = runner.valset
     indices = np.linspace(0, len(original_valset) - 1,
                           min(args.eval_views, len(original_valset)), dtype=int).tolist()
@@ -433,12 +495,15 @@ def main():
     if split_growth:
         metadata["position_schedule"]["mcmc_clock_origin"] = None
         metadata["lidar_split_growth"] = runner.lidar_growth.metadata()
+    if args.lidar_planes:
+        metadata["planar_geometry"] = "planar_summary.json"
     if full_schedule:
         seen_indices = select_training_indices(len(runner.trainset), args.eval_views)
         seen_train_views = torch.utils.data.Subset(runner.trainset, seen_indices)
         metadata.update(
             evaluation_steps=cfg.eval_steps,
             final_validation_views=len(original_valset),
+            validation_all_images=[runner.parser.image_names[int(i)] for i in original_valset.indices],
             train_sample_images=[
                 runner.parser.image_names[int(original_trainset.indices[train_indices[i]])]
                 for i in seen_indices

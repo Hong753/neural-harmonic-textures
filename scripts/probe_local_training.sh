@@ -24,6 +24,17 @@ log_file="$log_dir/training.log"
 echo "Live training log: $log_file"
 export NHT_PROBE_RESULT_FILE="$log_dir/result-path"
 extra_args=()
+if [[ "${NHT_LIDAR_PLANES:-0}" == 1 ]]; then
+    extra_args+=(--lidar-planes)
+    [[ -z "${PLANE_VOXEL_FRACTION:-}" ]] || extra_args+=(--plane-voxel-fraction "$PLANE_VOXEL_FRACTION")
+    [[ -z "${PLANE_TOLERANCE_FRACTION:-}" ]] || extra_args+=(--plane-tolerance-fraction "$PLANE_TOLERANCE_FRACTION")
+    if [[ -n "${PLANE_EVIDENCE_DIRS:-}" ]]; then
+        IFS=: read -r -a evidence_dirs <<< "$PLANE_EVIDENCE_DIRS"
+        for evidence_dir in "${evidence_dirs[@]}"; do
+            extra_args+=(--plane-evidence "$evidence_dir")
+        done
+    fi
+fi
 [[ -z "${RESULT_DIR:-}" ]] || extra_args+=(--result-dir "$RESULT_DIR")
 [[ -z "${DATA_CACHE:-}" ]] || extra_args+=(--data-cache "$DATA_CACHE")
 [[ -z "${INIT_CAP:-}" ]] || extra_args+=(--init-cap "$INIT_CAP")

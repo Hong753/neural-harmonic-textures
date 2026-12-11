@@ -1,5 +1,8 @@
 # Orange4F on three 80 GB A100s
 
+For the continuous arm with local LiDAR plane constraints, see
+[LiDAR-guided planar NHT](PLANAR_NHT.md).
+
 These independent runs use all native LiDAR rows in the registered COLMAP model
 at `/data/colmap_scenes/orange4f`. All start from the same 17,461,276 points
 reported for this scene, with seed 42 and GPU Adam. Initialization reads the raw
