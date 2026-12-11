@@ -251,6 +251,32 @@
       el("normal-panel").hidden = !frames.some(f => f.mogeNormal);
       el("toolbar").hidden = false;
       updateViews();
+
+      // Standalone exports work offline. A live mask gallery can also pick up
+      // the new image panels when the geometry stage publishes its gallery.
+      if (!data.cloud && /^https?:$/.test(window.location.protocol)) {
+        async function checkGeometry() {
+          try {
+            const response = await fetch("/_status.json", {cache: "no-store"});
+            if (response.ok) {
+              if (!response.headers.get("content-type")?.includes("application/json")) return;
+              const state = await response.json().catch(() => null);
+              if (typeof state?.cloud_ready !== "boolean") return;
+              if (state.cloud_ready) {
+                window.location.reload();
+                return;
+              }
+              el("cloud").href = "/cloud.html";
+              el("cloud").hidden = false;
+              el("cloud").textContent = "Geometry progress ↗";
+            } else if (response.status < 500) {
+              return;
+            }
+          } catch { /* The viewer may be restarting. */ }
+          setTimeout(checkGeometry, 10000);
+        }
+        checkGeometry();
+      }
     })();
   </script>
 </body>

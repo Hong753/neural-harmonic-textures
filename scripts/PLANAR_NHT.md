@@ -228,11 +228,14 @@ bash scripts/run_orange4f_stage.sh train 0
 
 #### View the priors
 
-After the masks gallery becomes available, run this in a separate A100
-terminal. Open the camera URL printed by the server. It uses the server
+Start the viewer in a separate A100 terminal at any time, even before starting
+the masks stage. Open either URL printed by the server immediately. The page
+shows map counts during preparation. The camera URL switches automatically
+when the masks stage publishes `review/index.html`. The 3D URL opens the
+cloud when the geometry stage publishes `review/cloud.html`. An open camera
+gallery also refreshes to show the geometry overlays. The URLs use the server
 address from the SSH session. Use `--public-host` if your browser
 reaches the A100 through a different address.
-Refresh after the geometry stage, then choose **Explore 3D planes**.
 
 ```bash
 source /opt/anaconda3/etc/profile.d/conda.sh &&

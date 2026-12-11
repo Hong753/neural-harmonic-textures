@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Preparing plane priors</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.5 Inter, system-ui, sans-serif; color: #eef2f3; background: #111518; }
+    * { box-sizing: border-box; }
+    body { max-width: 680px; margin: 0 auto; padding: clamp(32px, 8vh, 84px) 22px; }
+    h1 { font-weight: 600; font-size: clamp(25px, 4vw, 35px); letter-spacing: -.035em; margin: 0; }
+    p { margin: 8px 0 24px; color: #c5cfd3; }
+    dl { border-top: 1px solid #394147; }
+    dl div { display: flex; gap: 16px; justify-content: space-between; align-items: baseline; padding: 12px 0; border-bottom: 1px solid #394147; }
+    dd { margin: 0; color: #adb9bf; font-variant-numeric: tabular-nums; text-align: right; }
+    dd[data-ready="true"], a { color: #99d9c9; }
+    #connection { margin: 16px 0; }
+    #connection:empty { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Preparing plane priors</h1>
+    <p id="destination">This page will open the camera gallery as soon as the mask overlays are ready.</p>
+    <dl aria-label="Preparation progress">
+      <div><dt>SAM 3 masks</dt><dd id="sam3">Waiting</dd></div>
+      <div><dt>PixelwisePlanarity masks</dt><dd id="pixelwise">Waiting</dd></div>
+      <div><dt>Camera gallery</dt><dd id="gallery">Waiting</dd></div>
+      <div><dt>MoGe-3 depth and normals</dt><dd id="moge3">Waiting</dd></div>
+      <div><dt>Fitted LiDAR prior</dt><dd id="prior">Waiting</dd></div>
+      <div><dt>3D plane viewer</dt><dd id="cloud">Waiting</dd></div>
+    </dl>
+    <p id="connection" role="status"></p>
+    <a id="cameras" href="/" hidden>Open camera gallery</a>
+    <noscript>Refresh this page to check whether the gallery is ready.</noscript>
+  </main>
+  <script>
+    (() => {
+      "use strict";
+      const waitingForCloud = location.pathname === "/cloud.html";
+      if (waitingForCloud) {
+        document.getElementById("destination").textContent = "Your 3D viewer will open here when the fitted planes are ready.";
+      }
+      const connection = document.getElementById("connection");
+      const format = new Intl.NumberFormat();
+      async function check() {
+        try {
+          const response = await fetch("/_status.json", {cache: "no-store"});
+          if (!response.ok) throw new Error();
+          const state = await response.json();
+          if (waitingForCloud ? state.cloud_ready : state.camera_ready) {
+            location.reload();
+            return;
+          }
+          const total = Number.isInteger(state.total_views) && state.total_views > 0 ? state.total_views : null;
+          for (const name of ["sam3", "pixelwise", "gallery", "moge3", "prior", "cloud"]) {
+            const stage = state.stages[name], value = document.getElementById(name);
+            let label = stage.complete ? "Ready" : "Waiting";
+            if (Number.isInteger(stage.count)) {
+              const count = format.format(stage.count);
+              label = total ? count + " / " + format.format(total) + " views" : count + " views";
+              if (stage.complete) label += " · Ready";
+            }
+            value.textContent = label;
+            value.dataset.ready = String(stage.complete);
+          }
+          document.getElementById("cameras").hidden = !(waitingForCloud && state.camera_ready);
+          connection.textContent = "";
+        } catch {
+          connection.textContent = "Waiting to reconnect to the gallery server…";
+        }
+        setTimeout(check, 5000);
+      }
+      check();
+    })();
+  </script>
+</body>
+</html>
