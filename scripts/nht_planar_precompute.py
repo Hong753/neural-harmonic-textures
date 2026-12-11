@@ -116,13 +116,29 @@ def build_prior(parser, train_indices, scene_scale, *, voxel_fraction, tolerance
 
 
 def precompute(directory, parser, train_indices, scene_scale, *, voxel_fraction, tolerance_fraction,
-               evidence_dirs, discover):
+               evidence_dirs, discover, reuse=False):
     directory = Path(directory).resolve()
     if directory.is_relative_to(Path(parser.data_dir).resolve()):
         raise ValueError("Choose a prior output outside the input scene")
-    if directory.exists():
+    if directory.exists() and not reuse:
         raise FileExistsError(f"Prior output already exists; choose a new path: {directory}")
     ids = _train_indices(parser, train_indices)
+    if directory.exists():
+        prior = load_precomputed(directory, parser, ids, scene_scale, voxel_fraction=voxel_fraction,
+                                 tolerance_fraction=tolerance_fraction)
+        if bool(prior["image_discovery"]) != discover:
+            raise ValueError(f"Existing prior has a different plane discovery setting: {directory}")
+        preview = directory / "plane_preview.ply"
+        if not preview.is_file() or not preview.stat().st_size:
+            raise ValueError(f"Existing prior is missing its plane preview: {preview}")
+        caches, _, _ = _cache_inputs(evidence_dirs, parser, ids)
+        # A migration can leave the recorded absolute path as a symlink to the new export.
+        recorded = [{**c, "directory": str(Path(c["directory"]).resolve())}
+                    for c in prior["evidence_provenance"]]
+        if caches != recorded:
+            raise ValueError(f"Existing prior used different evidence. Choose a fresh output for this fit: {directory}")
+        print(f"Reusing validated LiDAR plane prior: {directory}", flush=True)
+        return
     prior = build_prior(parser, ids, scene_scale, voxel_fraction=voxel_fraction,
                         tolerance_fraction=tolerance_fraction, evidence_dirs=evidence_dirs, discover=discover)
     directory.parent.mkdir(parents=True, exist_ok=True)
@@ -196,14 +212,15 @@ def load_precomputed(directory, parser, train_indices, scene_scale, *, voxel_fra
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--source", type=Path, required=True)
-    ap.add_argument("--output", type=Path, required=True, help="Fresh directory for preview and reusable prior")
+    ap.add_argument("--output", type=Path, required=True, help="Directory for preview and reusable prior")
+    ap.add_argument("--reuse", action="store_true", help="Reuse a completed fit after validating its inputs and settings")
     ap.add_argument("--evidence", type=Path, action="append", default=[], help="Repeat once per model cache")
     ap.add_argument("--discover", action="store_true", help="Discover additional planes from training-view masks")
     ap.add_argument("--voxel-fraction", type=float, default=.006)
     ap.add_argument("--tolerance-fraction", type=float, default=.0012)
     args = ap.parse_args()
     source, output = args.source.expanduser().resolve(), args.output.expanduser().resolve()
-    if output.exists() or output.is_relative_to(source):
+    if (output.exists() and not args.reuse) or output.is_relative_to(source):
         ap.error(f"Choose a fresh output path outside the input scene: {output}")
     validate_scene_paths(source)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gsplat" / "examples"))
@@ -212,7 +229,7 @@ def main():
     parser = Parser(str(source), factor=1, normalize=True, test_every=8,
                     load_exposure=False, native_images_factor=True)
     precompute(output, parser, Dataset(parser, split="train").indices, parser.scene_scale * 1.1,
-               evidence_dirs=args.evidence, discover=args.discover,
+               evidence_dirs=args.evidence, discover=args.discover, reuse=args.reuse,
                voxel_fraction=args.voxel_fraction, tolerance_fraction=args.tolerance_fraction)
 
 

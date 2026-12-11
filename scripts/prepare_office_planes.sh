@@ -3,7 +3,10 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 source scripts/nht_conda.sh
-if (( $# > 1 )); then echo 'Usage: bash scripts/prepare_office_planes.sh [GPU_ID]' >&2; exit 2; fi
+usage='Usage: bash scripts/prepare_office_planes.sh [GPU_ID [all|masks|geometry]]'
+if (( $# > 2 )); then echo "$usage" >&2; exit 2; fi
+stage="${2:-all}"
+case "$stage" in all|masks|geometry) ;; *) echo "$usage" >&2; exit 2 ;; esac
 if [[ -n "${1:-}" ]]; then export CUDA_VISIBLE_DEVICES="$1"; fi
 
 scene="${SOURCE:-/data/colmap_scenes/orange_office}"
@@ -33,7 +36,7 @@ if [[ ! -v PIXELWISE_CACHE && ! -e "$px_cache" && -f "$geometry_root/pixelwise/m
     px_cache="$geometry_root/pixelwise"
 fi
 prior="$cache/prior"
-if [[ -e "$prior" ]]; then
+if [[ "$stage" == all && -e "$prior" ]]; then
     echo "Prior output already exists: $prior. Inspect it, or set PLANE_CACHE to a fresh directory." >&2
     exit 1
 fi
@@ -53,29 +56,47 @@ setup_model() {
 }
 
 shared=(--source "$scene" --views "$views")
-setup_model sam3 sam3.model.sam3_image_processor
-python scripts/prepare_nht_plane_evidence.py --backend sam3 --prompt-set "$prompt_set" "${sam_args[@]}" "${shared[@]}" \
-    --output "$cache/sam3" --previews
-evidence=(--evidence "$cache/sam3")
 review_args=(--cache "$cache")
-nht_conda_activate nht-a100
-python scripts/build_plane_review.py "${review_args[@]}"
+if [[ "$stage" != geometry ]]; then
+    setup_model sam3 sam3.model.sam3_image_processor
+    python scripts/prepare_nht_plane_evidence.py --backend sam3 --prompt-set "$prompt_set" "${sam_args[@]}" "${shared[@]}" \
+        --output "$cache/sam3" --previews
+    nht_conda_activate nht-a100
+    python scripts/build_plane_review.py "${review_args[@]}"
+fi
 
-setup_model moge3 moge.model.v3
-python scripts/prepare_nht_plane_evidence.py --backend moge3 "${moge_args[@]}" "${shared[@]}" \
-    --output "$moge_cache"
-evidence+=(--evidence "$moge_cache")
-review_args+=(--moge "$moge_cache")
-
-if [[ "${WITH_PIXELWISE:-0}" == 1 ]]; then
+if [[ "$stage" == masks || ( "$stage" == all && "${WITH_PIXELWISE:-0}" == 1 ) ]]; then
     setup_model pixelwise pxwplanar.inference.planarity.moge_inference
     python scripts/prepare_nht_plane_evidence.py --backend pixelwise-planarity "${shared[@]}" \
         --output "$px_cache" --previews
+fi
+if [[ "$stage" == masks ]]; then
+    nht_conda_activate nht-a100
+    python scripts/build_plane_review.py "${review_args[@]}" --pixelwise "$px_cache"
+    exit 0
+fi
+
+reuse=()
+if [[ "$stage" == geometry ]]; then
+    for mask_cache in "$cache/sam3" "$px_cache"; do
+        if [[ ! -s "$mask_cache/manifest.json" ]]; then
+            echo "Missing $mask_cache/manifest.json. Run the masks stage first." >&2
+            exit 1
+        fi
+    done
+    reuse+=(--reuse)
+fi
+setup_model moge3 moge.model.v3
+python scripts/prepare_nht_plane_evidence.py --backend moge3 "${moge_args[@]}" "${shared[@]}" \
+    --output "$moge_cache"
+evidence=(--evidence "$cache/sam3" --evidence "$moge_cache")
+review_args+=(--moge "$moge_cache")
+if [[ "$stage" == geometry || "${WITH_PIXELWISE:-0}" == 1 ]]; then
     evidence+=(--evidence "$px_cache")
     review_args+=(--pixelwise "$px_cache")
 fi
 
 nht_conda_activate nht-a100
-python scripts/nht_planar_precompute.py --source "$scene" --output "$prior" --discover "${evidence[@]}"
+python scripts/nht_planar_precompute.py --source "$scene" --output "$prior" --discover "${reuse[@]}" "${evidence[@]}"
 python scripts/inspect_nht_planes.py --run "$prior" --source "$scene" --output "$cache/projections" --views 6
 python scripts/build_plane_review.py "${review_args[@]}"

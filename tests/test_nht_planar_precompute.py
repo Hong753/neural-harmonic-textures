@@ -106,6 +106,19 @@ class TestPrecomputedPlanarPrior(unittest.TestCase):
         prior = self.load()
         self.assertEqual(prior["image_evidence"]["voting_views"], 2)
         self.assertEqual(len(prior["evidence_provenance"]), 2)
+        # Match the compatibility symlink made when old priors move to 3dgs_outputs.
+        moved = self.root / "new-sam3"
+        masks.rename(moved)
+        masks.symlink_to(moved, target_is_directory=True)
+        with patch("nht_planar_precompute.build_prior", side_effect=AssertionError("should reuse the fit")):
+            self.make(reuse=True, discover=True, evidence_dirs=[moved, geometry])
+        with self.assertRaisesRegex(ValueError, "plane discovery setting"):
+            self.make(reuse=True, discover=False, evidence_dirs=[moved, geometry])
+        with self.assertRaisesRegex(ValueError, "different evidence"):
+            self.make(reuse=True, discover=True, evidence_dirs=[moved])
+        np.savez(moved / "1.jpg.npz", segments=np.zeros((2, 2), np.int32))
+        with self.assertRaisesRegex(ValueError, "different evidence"):
+            self.make(reuse=True, discover=True, evidence_dirs=[moved, geometry])
         (Path(self.parser.data_dir) / "images" / "1.jpg").write_bytes(b"new RGB")
         with self.assertRaisesRegex(ValueError, "Training images"):
             self.load()
