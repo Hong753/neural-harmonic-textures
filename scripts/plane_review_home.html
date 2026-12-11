@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Plane priors</title>
+  <title>Scene viewer</title>
   <style>
     :root { color-scheme: dark; font: 16px/1.45 Inter, system-ui, sans-serif; color: #eef2f3; background: #111518; }
     * { box-sizing: border-box; }
@@ -29,8 +29,13 @@
 </head>
 <body>
   <main>
-    <header><h1>Plane priors</h1><span id="total"></span></header>
-    <nav aria-label="Prior viewers">
+    <header><h1 id="scene">Scene viewer</h1><span id="total"></span></header>
+    <nav aria-label="Scene viewers">
+      <a href="/reconstruction/"><strong>Interactive reconstruction</strong>
+        <span class="desc">Select an NHT checkpoint and move the camera through the scene.</span>
+        <span class="status" id="checkpoint-count">Checking checkpoints…</span></a>
+      <a href="/renders/"><strong>Saved evaluation renders</strong>
+        <span class="desc">Browse the training and validation images rendered during optimization.</span></a>
       <a href="/camera/"><strong>Camera comparison</strong>
         <span class="desc">Compare the priors against the same RGB photograph.</span>
         <span class="status" data-stage="gallery">Checking gallery…</span></a>
@@ -59,6 +64,27 @@
   <script>
     const number = new Intl.NumberFormat();
     const connection = document.getElementById("connection");
+    async function updateCheckpoints() {
+      const label = document.getElementById("checkpoint-count");
+      try {
+        const response = await fetch("/api/reconstruction", {cache: "no-store"});
+        if (!response.ok) throw new Error();
+        const {scene, checkpoints} = await response.json();
+        const title = {orange_office: "Orange Office", orange4f: "Orange4F"}[scene] || scene;
+        if (title) {
+          document.getElementById("scene").textContent = title;
+          document.title = title + " · Scene viewer";
+        }
+        const count = checkpoints.length;
+        label.textContent = count === 0 ? "Waiting for the first checkpoint" :
+          number.format(count) + (count === 1 ? " checkpoint available" : " checkpoints available");
+        label.dataset.available = String(count > 0);
+      } catch {
+        label.textContent = "Checking for checkpoints…";
+        label.dataset.available = "false";
+      }
+      setTimeout(updateCheckpoints, 5000);
+    }
     async function updateProgress() {
       try {
         const response = await fetch("/_status.json", {cache: "no-store"});
@@ -88,6 +114,7 @@
       setTimeout(updateProgress, 5000);
     }
     updateProgress();
+    updateCheckpoints();
   </script>
 </body>
 </html>

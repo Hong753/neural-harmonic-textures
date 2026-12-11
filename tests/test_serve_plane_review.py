@@ -7,9 +7,11 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from unittest.mock import Mock
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from serve_plane_review import GalleryProgress, ReviewHandler
+from serve_plane_review import GalleryProgress, ReviewHandler, SceneRuns
 
 
 class TestLiveReview(unittest.TestCase):
@@ -40,7 +42,10 @@ class TestLiveReview(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp) / "review"
             progress = GalleryProgress(directory)
-            handler = partial(ReviewHandler, progress=progress)
+            renderer = Mock()
+            renderer.status.return_value = {"state": "idle"}
+            runs = SceneRuns("orange_office", Path(temp), renderer)
+            handler = partial(ReviewHandler, progress=progress, runs=runs)
             with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
                 worker = Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
                 worker.start()
@@ -59,6 +64,14 @@ class TestLiveReview(unittest.TestCase):
 
                     dashboard = fetch("/")
                     self.assertEqual(dashboard, fetch("/index.html"))
+                    self.assertIn(b'href="/reconstruction/"', dashboard)
+                    self.assertIn(b'href="/renders/"', dashboard)
+                    self.assertIn(b"Checkpoint", fetch("/reconstruction/"))
+                    self.assertIn(b"<html", fetch("/renders/"))
+                    inventory = json.loads(fetch("/api/reconstruction"))
+                    self.assertEqual(inventory, {"scene": "orange_office", "checkpoints": [],
+                                                 "renderer": {"state": "idle"}})
+                    self.assertEqual(json.loads(fetch("/api/renders"))["renders"], [])
                     for layer in ("sam3", "pixelwise", "depth", "normals", "lidar"):
                         self.assertIn(f'href="/prior/{layer}/"'.encode(), dashboard)
                         self.assertTrue(fetch(f"/prior/{layer}/"))
@@ -76,3 +89,44 @@ class TestLiveReview(unittest.TestCase):
                     self.assertEqual(fetch("/cloud.html"), b"Published 3D cloud")
                 finally:
                     server.shutdown()
+
+    def test_control_only_loads_listed_scene_checkpoints(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            checkpoint = root / "planar-moge_all/ckpts/ckpt_6999_rank0.pt"
+            checkpoint.parent.mkdir(parents=True)
+            with ZipFile(checkpoint, "w") as archive:
+                for record in ("data.pkl", "version", "data/0"):
+                    archive.writestr("checkpoint/" + record, b"fixture")
+            renderer = Mock()
+            renderer.select.return_value = {"state": "loading"}
+            renderer.stop.return_value = {"state": "idle"}
+            runs = SceneRuns("orange_office", root, renderer)
+            identifier = runs.checkpoints.list()[0]["id"]
+            handler = partial(ReviewHandler, progress=GalleryProgress(root / "review"), runs=runs)
+            with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+                worker = Thread(target=server.serve_forever, kwargs={"poll_interval": .02})
+                worker.start()
+                try:
+                    def post(action, payload, origin=""):
+                        headers = {"Content-Type": "application/json"}
+                        if origin:
+                            headers["Origin"] = origin
+                        conn = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                        try:
+                            conn.request("POST", "/api/reconstruction/" + action, json.dumps(payload), headers)
+                            resp = conn.getresponse()
+                            return resp.status, json.loads(resp.read())
+                        finally:
+                            conn.close()
+
+                    self.assertEqual(post("load", {"checkpoint": str(checkpoint)})[0], 404)
+                    self.assertEqual(post("load", {"checkpoint": identifier}, "http://another-host")[0], 403)
+                    renderer.select.assert_not_called()
+                    self.assertEqual(post("load", {"checkpoint": identifier}), (200, {"state": "loading"}))
+                    renderer.select.assert_called_once_with(identifier, checkpoint)
+                    self.assertEqual(post("stop", {}), (200, {"state": "idle"}))
+                    renderer.stop.assert_called_once_with()
+                finally:
+                    server.shutdown()
+                    worker.join()

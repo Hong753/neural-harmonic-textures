@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Evaluation renders</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.5 Inter, system-ui, sans-serif; color: #eef2f3; background: #111518; }
+    body { max-width: 1560px; margin: auto; padding: 22px clamp(15px, 3vw, 48px); }
+    nav, #filters, .camera { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+    nav { justify-content: space-between; }
+    a { color: #a5dfd2; text-underline-offset: .22em; }
+    h1 { font-size: clamp(1.65rem, 3vw, 2.25rem); font-weight: 600; letter-spacing: -.04em; margin: 16px 0; }
+    #filters { border-block: 1px solid #394147; padding: 12px 0; }
+    label { display: flex; align-items: center; gap: 7px; }
+    button, select { font: inherit; font-size: .92rem; padding: 6px 9px; max-width: 100%; border: 1px solid #475057; border-radius: 5px; background: #22282d; color: inherit; }
+    button:enabled, select:enabled { cursor: pointer; }
+    button:disabled, select:disabled { opacity: .45; }
+    :focus-visible { outline: 2px solid #8edbcb; outline-offset: 3px; }
+    figure { margin: 18px 0; }
+    figcaption { display: grid; grid-template-columns: 1fr 1fr; margin: 6px 0; }
+    img { width: 100%; height: auto; display: block; }
+    #status { color: #b5c1c8; }
+    [hidden], #status:empty { display: none; }
+  </style>
+</head>
+<body>
+  <nav><a href="/">← Scene dashboard</a><a href="/reconstruction/">Interactive reconstruction ↗</a></nav>
+  <h1 id="title">Evaluation renders</h1>
+  <div id="filters">
+    <label>Run <select id="run" disabled></select></label>
+    <label>Update <select id="update" disabled></select></label>
+    <label>Split <select id="split" disabled></select></label>
+    <div class="camera">
+      <label>Camera <select id="camera" disabled></select></label>
+      <button id="prev" aria-label="Previous camera" disabled>←</button>
+      <button id="next" aria-label="Next camera" disabled>→</button>
+    </div>
+  </div>
+  <p id="status" role="status">Checking for completed renders…</p>
+  <figure id="pair" hidden><figcaption><span>Photograph</span><span>NHT prediction</span></figcaption>
+    <a id="original" target="_blank" rel="noopener"><img id="image" alt="Photograph on the left and NHT prediction on the right"></a>
+  </figure>
+  <script>
+    const byId = id => document.getElementById(id);
+    const run = byId("run"), update = byId("update"), split = byId("split"), camera = byId("camera");
+    const splits = {val_subset: "Held-out subset", val: "Validation", train_sample: "Training sample"};
+    const number = new Intl.NumberFormat();
+    let renders = [], shown = "", imageFailed = false;
+
+    function fill(select, options) {
+      const previous = select.value;
+      if (options.length !== select.length || options.some(([value, label], i) =>
+        value !== select.options[i].value || label !== select.options[i].text)) {
+        select.replaceChildren(...options.map(([value, label]) => new Option(label, value)));
+        if (options.some(([value]) => value === previous)) select.value = previous;
+      }
+      select.disabled = !options.length;
+    }
+    function display() {
+      const runs = Array.from(new Set(renders.map(r => r.run)));
+      fill(run, runs.map(name => [name, name]));
+      const forRun = renders.filter(r => r.run === run.value);
+      const updates = Array.from(new Set(forRun.map(r => r.update))).sort((a, b) => b - a);
+      fill(update, updates.map(n => [String(n), number.format(n)]));
+      const atUpdate = forRun.filter(r => r.update === Number(update.value));
+      const present = new Set(atUpdate.map(r => r.split));
+      fill(split, Object.entries(splits).filter(([s]) => present.has(s)));
+      const views = atUpdate.filter(r => r.split === split.value);
+      fill(camera, views.map(r => [String(r.camera), r.name || "View " + number.format(r.camera + 1)]));
+      byId("prev").disabled = camera.selectedIndex < 1;
+      byId("next").disabled = camera.selectedIndex < 0 || camera.selectedIndex >= views.length - 1;
+      const view = views[camera.selectedIndex];
+      byId("pair").hidden = !view;
+      if (!view) {
+        shown = "";
+        byId("status").textContent = "Waiting for the trainer to save its first evaluation render.";
+        return;
+      }
+      if (view.id !== shown || imageFailed) {
+        shown = view.id;
+        imageFailed = false;
+        const path = "/api/renders/" + shown + ".png";
+        const image = byId("image");
+        image.hidden = true;
+        byId("status").textContent = "Loading image…";
+        image.onload = () => { image.hidden = false; byId("status").textContent = ""; };
+        image.onerror = () => { imageFailed = true; byId("status").textContent = "Image unavailable. Checking again…"; };
+        image.src = path;
+        byId("original").href = path;
+      } else if (!byId("image").hidden) {
+        byId("status").textContent = "";
+      }
+    }
+    for (const input of [run, update, split, camera]) input.onchange = display;
+    for (const [button, delta] of [["prev", -1], ["next", 1]]) {
+      byId(button).onclick = () => { camera.selectedIndex += delta; display(); };
+    }
+    async function refresh() {
+      try {
+        const response = await fetch("/api/renders", {cache: "no-store"});
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        const scene = {orange4f: "Orange4F", orange_office: "Orange Office"}[data.scene];
+        if (scene) document.title = byId("title").textContent = scene + " · Evaluation renders";
+        renders = data.renders;
+        display();
+      } catch {
+        byId("status").textContent = "Reconnecting to the dashboard…";
+      }
+      setTimeout(refresh, 5000);
+    }
+    refresh();
+  </script>
+</body>
+</html>

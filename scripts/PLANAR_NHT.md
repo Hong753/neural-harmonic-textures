@@ -279,6 +279,31 @@ cd ~/neural-harmonic-textures &&
 python scripts/serve_plane_review.py --scene orange_office
 ```
 
+### Explore a reconstruction during training
+
+Both dashboards have an **Interactive reconstruction** button. Select a run
+and update, then click **Load checkpoint** to navigate its NHT rendering.
+For the current 120k recipe, model saves are scheduled at 7k, 30k, 60k and
+120k. The list refreshes while training runs. Select another completed save
+and click **Switch checkpoint** to load it. **Stop viewer** releases the
+renderer's GPU memory. Each scene has one active model shared by its open tabs.
+
+**Saved evaluation renders** shows the photograph and prediction side by
+side. Choose the run, update, split and camera. The first sample evaluation
+is scheduled at 1k. This page reads completed PNGs and can be used with the
+GPU viewer stopped.
+
+| Scene | Dashboard | Interactive renderer | Default viewer GPU |
+| --- | ---: | ---: | ---: |
+| Orange4F | 8097 | 8107 | 0 |
+| Orange Office | 8098 | 8108 | 1 |
+
+Restart each dashboard process after pulling this update. Keep training
+running in its own terminal. To use a spare GPU, pass its physical index
+with `--viewer-gpu` on the dashboard command. The browser connects to the
+dashboard port for the controls and directly to the renderer port for the
+interactive view. Use `--viewer-port` to choose a different renderer port.
+
 ### Train a LiDAR-only comparison on Orange Office
 
 ```bash

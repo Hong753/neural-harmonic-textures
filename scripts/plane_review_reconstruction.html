@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Interactive reconstruction</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.5 Inter, system-ui, sans-serif; color: #eef2f3; background: #111518; }
+    * { box-sizing: border-box; }
+    body { max-width: 1600px; margin: auto; padding: 22px clamp(16px, 3vw, 48px) 32px; }
+    a { color: #a5dfd2; text-underline-offset: .22em; }
+    h1 { font-size: clamp(1.65rem, 3vw, 2.25rem); font-weight: 600; letter-spacing: -.04em; margin: 16px 0; }
+    form { display: flex; flex-wrap: wrap; align-items: center; gap: 9px 12px; border-block: 1px solid #394147; padding: 14px 0; }
+    select, button { font: inherit; font-size: .92rem; padding: 8px 12px; border: 1px solid #475057; border-radius: 5px; background: #22282d; color: inherit; }
+    select { min-width: 0; max-width: 100%; }
+    button:enabled, select:enabled { cursor: pointer; }
+    button:disabled, select:disabled { opacity: .48; }
+    #load:enabled { background: #b4e6d8; border-color: #b4e6d8; color: #0d2420; font-weight: 600; }
+    .summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; margin: 14px 0; }
+    #status { margin: 0; color: #c5ced1; }
+    #error { white-space: pre-wrap; overflow-wrap: anywhere; color: #ffbeb1; }
+    iframe { display: block; width: 100%; height: 74vh; min-height: 440px; border: 1px solid #384047; border-radius: 5px; background: #171c20; }
+    :focus-visible { outline: 2px solid #8edbcb; outline-offset: 3px; }
+    [hidden], #error:empty { display: none !important; }
+    @media (max-width: 620px) {
+      form label { width: 100%; }
+      select { width: 100%; }
+      iframe { min-height: 340px; }
+    }
+  </style>
+</head>
+<body>
+  <a id="back" href="/">← Scene viewer</a>
+  <main>
+    <h1>Interactive reconstruction</h1>
+    <form id="controls">
+      <label for="checkpoint">Checkpoint</label>
+      <select id="checkpoint" disabled><option>Checking checkpoints…</option></select>
+      <button id="load" type="submit" disabled>Load checkpoint</button>
+      <button id="stop" type="button" hidden>Stop viewer</button>
+    </form>
+    <div class="summary">
+      <p id="status" role="status">Checking for completed checkpoints…</p>
+      <a id="open" target="_blank" rel="noopener" hidden>Open viewer in a new tab ↗</a>
+    </div>
+    <p id="error" role="alert"></p>
+    <div id="viewport"></div>
+    <noscript>Enable JavaScript to select a checkpoint and open the renderer.</noscript>
+  </main>
+  <script>
+    (() => {
+      "use strict";
+      const byId = id => document.getElementById(id);
+      const picker = byId("checkpoint"), link = byId("open"), viewport = byId("viewport");
+      const format = new Intl.NumberFormat(), api = "/api/reconstruction";
+      let checkpoints = [], renderer = {state: "idle"}, scene = "", frameKey = "";
+      let changing = false, epoch = 0, timer, requestError = "";
+
+      function name(item) {
+        return item.run + " · Update " + format.format(item.update);
+      }
+
+      function updatePicker(items) {
+        const same = items.length === checkpoints.length &&
+          items.every((item, i) => item.id === checkpoints[i].id);
+        if (same && (items.length || picker.options[0]?.value === "")) return;
+        const chosen = picker.value;
+        checkpoints = items;
+        const options = document.createDocumentFragment();
+        const groups = new Map();
+        for (const item of items) {
+          if (!groups.has(item.run)) {
+            const group = document.createElement("optgroup");
+            group.label = item.run;
+            groups.set(item.run, group);
+            options.append(group);
+          }
+          // Include the run in the selected option even when the menu is closed.
+          groups.get(item.run).append(new Option(name(item), item.id));
+        }
+        if (!items.length) options.append(new Option("Waiting for the first checkpoint", ""));
+        picker.replaceChildren(options);
+        picker.value = [chosen, renderer.checkpoint, items[0]?.id].find(id => items.some(item => item.id === id)) || "";
+      }
+
+      function draw() {
+        const state = renderer.state;
+        const running = state === "ready" || state === "loading";
+        const active = checkpoints.find(item => item.id === renderer.checkpoint);
+        const description = active ? name(active) : "checkpoint";
+        const same = running && renderer.checkpoint === picker.value;
+        picker.disabled = changing || !checkpoints.length;
+        byId("load").disabled = changing || !picker.value || same;
+        byId("load").textContent = running && !same ? "Switch checkpoint" : "Load checkpoint";
+        byId("stop").hidden = !running;
+        byId("stop").disabled = changing;
+        const gpu = renderer.gpu == null ? "" : " on GPU " + renderer.gpu;
+        if (state === "loading") byId("status").textContent = "Loading " + description + gpu + "…";
+        else if (state === "ready") byId("status").textContent = "Viewing " + description + gpu + ".";
+        else if (state === "error") byId("status").textContent = "The renderer stopped. You can load a checkpoint again.";
+        else byId("status").textContent = checkpoints.length
+          ? "Select a checkpoint to start the GPU viewer."
+          : "Completed checkpoints will appear here as training saves them.";
+        byId("error").textContent = requestError || renderer.error || "";
+
+        const show = state === "ready" && Number.isInteger(renderer.port) && renderer.port > 0;
+        const key = show ? JSON.stringify([renderer.checkpoint, renderer.port]) : "";
+        if (key !== frameKey) {
+          frameKey = key;
+          viewport.replaceChildren();
+          link.hidden = !show;
+          link.removeAttribute("href");
+          if (show) {
+            const url = new URL("/", location.href);
+            url.port = renderer.port;
+            link.href = url.href;
+            const frame = document.createElement("iframe");
+            frame.title = "Explore " + scene + " · " + description;
+            frame.src = url.href;
+            frame.allow = "fullscreen";
+            viewport.append(frame);
+          }
+        }
+      }
+
+      async function refresh() {
+        clearTimeout(timer);
+        if (changing) return;
+        const current = ++epoch;
+        try {
+          const res = await fetch(api, {cache: "no-store"});
+          if (!res.ok) throw new Error();
+          const data = await res.json();
+          if (current !== epoch) return;
+          scene = {orange_office: "Orange Office", orange4f: "Orange4F"}[data.scene] || data.scene;
+          byId("back").textContent = "← " + scene;
+          document.title = scene + " · Interactive reconstruction";
+          renderer = data.renderer;
+          updatePicker(data.checkpoints);
+          draw();
+        } catch {
+          if (current !== epoch) return;
+          byId("error").textContent = "Reconnecting to the scene viewer…";
+        }
+        if (current === epoch) timer = setTimeout(refresh, renderer.state === "loading" ? 1500 : 5000);
+      }
+
+      async function act(action, payload) {
+        if (changing) return;
+        changing = true;
+        ++epoch;
+        clearTimeout(timer);
+        requestError = "";
+        draw();
+        try {
+          const res = await fetch(api + "/" + action, {
+            method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+          });
+          let result;
+          try { result = await res.json(); } catch { throw new Error("The scene viewer returned HTTP " + res.status + "."); }
+          if (!res.ok) throw new Error(result.error || "Request failed (HTTP " + res.status + ").");
+          renderer = result;
+        } catch (err) {
+          requestError = err.message;
+        } finally {
+          changing = false;
+          draw();
+          refresh();
+        }
+      }
+
+      picker.onchange = () => { requestError = ""; draw(); };
+      byId("controls").onsubmit = event => {
+        event.preventDefault();
+        if (!byId("load").disabled) act("load", {checkpoint: picker.value});
+      };
+      byId("stop").onclick = () => act("stop", {});
+      refresh();
+    })();
+  </script>
+</body>
+</html>
