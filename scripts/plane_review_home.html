@@ -45,6 +45,9 @@
       <a href="/prior/pixelwise/"><strong>PixelwisePlanarity masks</strong>
         <span class="desc">Planar regions identified from image geometry.</span>
         <span class="status" data-stage="pixelwise">Checking views…</span></a>
+      <a href="/pixelwise-3d/"><strong>Camera planes in 3D</strong>
+        <span class="desc">Orbit one camera’s PixelwisePlanarity segments using its predicted depth.</span>
+        <span class="status" data-stage="pixelwise">Checking views…</span></a>
       <a href="/prior/depth/"><strong>MoGe-3 depth</strong>
         <span class="desc">Predicted depth along the camera axis.</span>
         <span class="status" data-stage="moge3">Checking views…</span></a>
@@ -53,8 +56,8 @@
         <span class="status" data-stage="moge3">Checking views…</span></a>
       <a href="/prior/lidar/"><strong>Projected LiDAR planes</strong>
         <span class="desc">Fitted plane IDs overlaid on each photograph.</span>
-        <span class="status" data-stage="cloud">Checking projections…</span></a>
-      <a href="/cloud.html"><strong>Interactive 3D planes</strong>
+        <span class="status" data-stage="projections">Checking projections…</span></a>
+      <a href="/cloud.html"><strong>Scene-wide LiDAR planes in 3D</strong>
         <span class="desc">Rotate the LiDAR cloud and isolate individual planes.</span>
         <span class="status" data-stage="cloud">Checking 3D viewer…</span></a>
     </nav>
@@ -94,18 +97,25 @@
         const known = Number.isInteger(total) && total > 0;
         document.getElementById("total").textContent = known ? number.format(total) + " training views" : "";
         for (const label of document.querySelectorAll("[data-stage]")) {
-          const stage = state.stages[label.dataset.stage];
-          if (Number.isInteger(stage.count)) {
+          const kind = label.dataset.stage, stage = state.stages[kind];
+          if (kind === "gallery") {
+            label.textContent = stage.available ? "Browse available cameras" : "Waiting for the first camera map";
+          } else if (kind === "cloud" || kind === "projections") {
+            const steps = {lidar: "Initial LiDAR fit", discovered: "Multiview plane discovery",
+              verified: "Depth and normal verification", staged: "Fitted LiDAR planes", final: "Final LiDAR fit",
+              gallery: "Saved LiDAR planes", published: "Saved projections", projected: "Saved projections"};
+            label.textContent = stage.available ? (steps[stage.stage] || "Available") +
+              (kind === "projections" ? " · " + number.format(stage.count) + " cameras" : "") :
+              (stage.error || (kind === "cloud" ? "Waiting for the first fitted LiDAR cloud" : "Waiting for LiDAR planes and camera poses"));
+          } else if (Number.isInteger(stage.count)) {
             const count = number.format(stage.count);
             const counts = (known ? count + " / " + number.format(total) : count) + " views";
             let status = "Waiting for views";
             if (stage.complete) status = "Ready · " + counts;
             else if (stage.count > 0) status = counts + " available";
             label.textContent = status;
-          } else {
-            label.textContent = stage.complete ? "Ready" : "Waiting for publication";
           }
-          label.dataset.available = String(stage.complete || stage.count > 0);
+          label.dataset.available = String(stage.available || stage.complete || stage.count > 0);
         }
         connection.textContent = "";
       } catch {

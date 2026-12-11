@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Camera comparison · Plane priors</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.45 Inter, system-ui, sans-serif; color: #eef2f3; background: #111518; }
+    * { box-sizing: border-box; }
+    body { max-width: 1560px; margin: auto; padding: 22px clamp(16px, 3vw, 48px) 40px; }
+    a { color: #a5dfd2; text-underline-offset: .22em; }
+    nav, .controls, #legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+    nav { justify-content: space-between; }
+    h1 { font-size: clamp(1.65rem, 3vw, 2.25rem); font-weight: 600; letter-spacing: -.04em; margin: 16px 0; }
+    .controls { padding: 12px 0; border-block: 1px solid #394147; }
+    button, select { font: inherit; font-size: .92rem; padding: 6px 10px; max-width: 100%; border: 1px solid #475057; border-radius: 5px; background: #22282d; color: inherit; }
+    select { flex: 1; min-width: 0; max-width: 580px; }
+    button:enabled, select:enabled { cursor: pointer; }
+    :focus-visible { outline: 2px solid #8edbcb; outline-offset: 3px; }
+    button:disabled, select:disabled { opacity: .45; }
+    #count, p, #legend { color: #b8c3ca; font-size: .9rem; }
+    main { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; padding-top: 16px; }
+    figure { margin: 0; min-width: 0; }
+    figcaption { font-weight: 590; margin-bottom: 5px; }
+    .surface { overflow: hidden; border: 1px solid #384047; border-radius: 5px; background: #0c1012; }
+    .surface img { display: block; width: 100%; }
+    .surface p { margin: 12px; }
+    #legend { padding-top: 5px; font-size: .8rem; gap: 5px 12px; }
+    #legend i { display: inline-block; width: .62rem; height: .62rem; border-radius: 50%; margin-right: .36em; }
+    [hidden], #connection:empty { display: none !important; }
+    @media (max-width: 680px) { main { grid-template-columns: 1fr; } .controls label { flex-basis: 100%; } }
+  </style>
+</head>
+<body>
+  <nav><a href="/">← Scene dashboard</a><a href="/camera/export/" id="export" hidden>Filter by SAM prompt</a><a href="/cloud.html">Explore 3D planes ↗</a></nav>
+  <h1>Camera comparison</h1>
+  <div class="controls">
+    <label for="camera">Training camera</label>
+    <button id="prev" aria-label="Previous camera" disabled>←</button>
+    <select id="camera" disabled></select>
+    <button id="next" aria-label="Next camera" disabled>→</button>
+    <span id="count"></span>
+  </div>
+  <p id="empty" role="status">Checking camera priors…</p>
+  <p id="connection" role="status"></p>
+  <main id="planes" hidden></main>
+  <script>
+    (() => {
+      "use strict";
+      const $ = id => document.getElementById(id);
+      const layers = {
+        sam3: "SAM 3 masks", pixelwise: "PixelwisePlanarity masks", lidar: "Projected LiDAR planes",
+        depth: "MoGe-3 depth", normals: "MoGe-3 normals"
+      };
+      const panels = new Map(), inventories = new Map(), errors = new Set();
+      const picker = $("camera");
+      let views = [], selected = new URL(location.href).searchParams.get("camera");
+      let renderedOrder = [], refreshFrame = 0, promptKey = "";
+
+      for (const [key, label] of [["rgb", "Original RGB"], ...Object.entries(layers)]) {
+        const card = document.createElement("figure");
+        const caption = document.createElement("figcaption");
+        const title = document.createElement(key === "rgb" ? "span" : "a");
+        title.textContent = label;
+        caption.append(title);
+        const surface = document.createElement("div");
+        surface.className = "surface";
+        card.append(caption, surface);
+        if (key === "sam3") {
+          const legend = document.createElement("div");
+          legend.id = "legend";
+          card.append(legend);
+        }
+        panels.set(key, {title, surface, asset: null});
+        $("planes").append(card);
+      }
+
+      function showImage(key, source, view, revision) {
+        const panel = panels.get(key);
+        const asset = source ? "/api/prior/" + source + "/" + view.id +
+          (key === "rgb" ? "/rgb" : "/prior") + (revision ? "?revision=" + encodeURIComponent(revision) : "") : "";
+        if (panel.asset === asset) return;
+        panel.asset = asset;
+        const message = document.createElement("p");
+        if (!asset) {
+          message.textContent = "No result for this camera yet.";
+          panel.surface.replaceChildren(message);
+          return;
+        }
+        message.textContent = "Loading…";
+        const image = new Image();
+        image.alt = panel.title.textContent + " for " + view.name;
+        image.hidden = true;
+        image.onload = () => { image.hidden = false; message.hidden = true; };
+        image.onerror = () => {
+          message.textContent = "Image unavailable. Retrying…";
+          // Only retry if this request still belongs to the selected camera.
+          if (panel.asset === asset) panel.asset = null;
+        };
+        panel.surface.replaceChildren(message, image);
+        image.src = asset;
+      }
+
+      function display() {
+        refreshFrame = 0;
+        const union = new Map();
+        for (const inventory of inventories.values()) {
+          for (const item of inventory.items) union.set(item.id, item);
+        }
+        views = [...union.values()].sort((a, b) => a.name.localeCompare(b.name));
+        if (views.length !== renderedOrder.length || views.some((v, i) => v.id !== renderedOrder[i])) {
+          renderedOrder = views.map(v => v.id);
+          const options = document.createDocumentFragment();
+          for (const view of views) options.append(new Option(view.name, view.id));
+          picker.replaceChildren(options);
+        }
+        if (selected === null && views.length) selected = views[0].name;
+        const index = views.findIndex(view => view.name === selected), view = views[index];
+        picker.selectedIndex = index;
+        picker.disabled = !views.length;
+        $("prev").disabled = index <= 0;
+        $("next").disabled = index < 0 || index + 1 >= views.length;
+        $("count").textContent = views.length ? (view ? (index + 1).toLocaleString() + " / " : "") +
+          views.length.toLocaleString() + " available" : "";
+        $("planes").hidden = !view;
+        $("empty").hidden = Boolean(view);
+        $("connection").textContent = errors.size ? "Checking " + [...errors].map(key => layers[key]).join(", ") + " again…" : "";
+        if (!view) {
+          $("empty").textContent = selected !== null ? "No result for " + selected + " yet. You can choose another camera." :
+            "The first camera will appear here when its plane mask or geometry map is written.";
+          return;
+        }
+
+        const sources = Object.keys(layers).filter(key => inventories.get(key)?.ids.has(view.id));
+        showImage("rgb", sources.find(key => key !== "lidar") || sources[0], view);
+        for (const key of Object.keys(layers)) {
+          const inventory = inventories.get(key);
+          const panel = panels.get(key);
+          if (key === "lidar") {
+            const stage = {lidar: "LiDAR fit", discovered: "multiview discovery", verified: "geometry verified",
+              staged: "fitted", final: "final fit"}[inventory?.stage];
+            panel.title.textContent = layers.lidar + (stage ? " · " + stage : "");
+          }
+          panel.title.href = "/prior/" + key + "/?" + new URLSearchParams({camera: view.name});
+          showImage(key, inventory?.ids.has(view.id) && key, view, inventory?.revision);
+        }
+        const prompts = inventories.get("sam3")?.prompts || [];
+        const currentKey = JSON.stringify(prompts);
+        if (promptKey !== currentKey) {
+          promptKey = currentKey;
+          $("legend").replaceChildren(...prompts.map(prompt => {
+            const entry = document.createElement("span"), dot = document.createElement("i");
+            dot.style.backgroundColor = "rgb(" + prompt.color.join(",") + ")";
+            entry.append(dot, prompt.name);
+            return entry;
+          }));
+        }
+      }
+
+      function schedule() { if (!refreshFrame) refreshFrame = requestAnimationFrame(display); }
+
+      function choose(index) {
+        if (!views[index]) return;
+        selected = views[index].name;
+        const url = new URL(location.href);
+        url.searchParams.set("camera", selected);
+        history.replaceState(null, "", url);
+        schedule();
+      }
+      picker.onchange = () => choose(picker.selectedIndex);
+      $("prev").onclick = () => choose(picker.selectedIndex - 1);
+      $("next").onclick = () => choose(picker.selectedIndex + 1);
+      document.addEventListener("keydown", event => {
+        if (event.target === picker || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+          event.preventDefault();
+          choose(picker.selectedIndex + (event.key === "ArrowLeft" ? -1 : 1));
+        }
+      });
+
+      async function pollLayer(key) {
+        try {
+          const res = await fetch("/api/prior/" + key + "/views", {cache: "no-store"});
+          if (!res.ok) throw new Error();
+          const data = await res.json();
+          if (!Array.isArray(data.items)) throw new Error();
+          data.ids = new Set(data.items.map(view => view.id));
+          inventories.set(key, data);
+          errors.delete(key);
+        } catch { errors.add(key); }
+        schedule();
+        setTimeout(() => pollLayer(key), 5000);
+      }
+      async function checkExport() {
+        try {
+          const res = await fetch("/_status.json", {cache: "no-store"});
+          if (res.ok) {
+            const state = await res.json();
+            if (state.gallery_export_ready) {
+              $("export").hidden = false;
+              return;
+            }
+          }
+        } catch { /* Camera priors continue to load independently. */ }
+        setTimeout(checkExport, 10000);
+      }
+      for (const key of Object.keys(layers)) pollLayer(key);
+      checkExport();
+    })();
+  </script>
+</body>
+</html>

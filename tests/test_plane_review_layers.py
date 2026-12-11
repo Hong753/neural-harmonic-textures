@@ -1,9 +1,11 @@
 from io import BytesIO
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -11,6 +13,8 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from plane_review_layers import LayerStore
+from nht_plane_preview import save_plane_preview
+from inspect_nht_planes import _load_preview
 
 
 class TestPlaneReviewLayers(unittest.TestCase):
@@ -130,3 +134,64 @@ class TestPlaneReviewLayers(unittest.TestCase):
         for layer in ("../private", "unlisted"):
             with self.assertRaises(FileNotFoundError):
                 self.store.inventory(layer)
+
+    def test_project_current_sample_on_demand_and_refresh_for_same_camera(self):
+        model = self.scene / "sparse/0"
+        model.mkdir(parents=True)
+        (model / "cameras.bin").write_bytes(struct.pack("<QiiQQ4d", 1, 3, 1, 32, 24, 20, 20, 16, 12))
+        names = ["0-held-out.png", *self.names]
+        with (model / "images.bin").open("wb") as f:
+            f.write(struct.pack("<Q", len(names)))
+            for i, name in enumerate(names):
+                f.write(struct.pack("<i7di", i + 1, 1, 0, 0, 0, 0, 0, 0, 3))
+                f.write(name.encode() + b"\0" + struct.pack("<Q", 0))
+        live = self.cache / "prior.live"
+        live.mkdir(parents=True)
+        patch_data = dict(labels=np.array([0], dtype=np.int32), confidence=np.ones(1, np.float32))
+        xyz = np.array([[0., 0., 2.]])
+        def save(stage):
+            save_plane_preview(live / "plane_preview.ply", xyz, patch_data, np.eye(4),
+                               fit_stage=stage, source_scene=self.scene)
+        save("lidar")
+        with patch("plane_review_projections._load_preview", wraps=_load_preview) as sample_loader:
+            first = self.store.inventory("lidar")
+            self.assertEqual(first["stage"], "lidar")
+            self.assertEqual([v["name"] for v in first["items"]], sorted(self.names))
+            self.assertFalse(first["complete"])
+            sample_loader.assert_not_called()
+            view = first["items"][0]["id"]
+            photo = self.decoded("lidar", view, "rgb")
+            colored = self.decoded("lidar", view)
+            self.assertGreater(np.abs(photo.astype(float) - colored).max(), 25)
+            self.decoded("lidar", first["items"][1]["id"])
+            sample_loader.assert_called_once()
+            patch_data["labels"][:] = 1
+            save("discovered")
+            second = self.store.inventory("lidar")
+            self.assertEqual(first["items"], second["items"])
+            self.assertNotEqual(first["revision"], second["revision"])
+            self.assertGreater(np.abs(colored.astype(float) - self.decoded("lidar", view)).max(), 25)
+            self.assertEqual(sample_loader.call_count, 2)
+            prior = self.cache / "prior"
+            prior.mkdir()
+            (prior / "prior_manifest.json").write_text(json.dumps({"source": {"source_scene": str(self.scene)}}))
+            save_plane_preview(prior / "plane_preview.ply", xyz, patch_data, np.eye(4))
+            final = self.store.inventory("lidar")
+            self.assertTrue(final["complete"])
+            self.assertEqual(final["stage"], "final")
+        self.assertFalse(self.review.exists())
+        self.assertFalse((model / "points3D.bin").exists())
+
+    def test_standalone_inspection_pair_before_gallery(self):
+        output = self.cache / "projections" / (self.names[0] + ".plane-overlay.jpg")
+        output.parent.mkdir(parents=True)
+        pair = Image.new("RGB", (64, 24), "red")
+        pair.paste("blue", (32, 0, 64, 24))
+        pair.save(output)
+        result = self.store.inventory("lidar")
+        self.assertEqual(result["stage"], "projected")
+        key = result["items"][0]["id"]
+        for kind, expected in (("rgb", [255, 0, 0]), ("prior", [0, 0, 255])):
+            image = self.decoded("lidar", key, kind)
+            self.assertEqual(image.shape, (24, 32, 3))
+            np.testing.assert_allclose(image[12, 8], expected, atol=4)

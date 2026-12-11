@@ -75,15 +75,21 @@ def _cache_inputs(directories, parser, train_ids, *, all_evidence_views=False):
         if geometry:
             geometry_dirs.append(root)
         has_masks |= masks
-        # Hash the files used for this split once. A trained prior remains a
-        # self-contained artifact even after the model environments are removed.
-        map_digest = hashlib.sha256()
-        for name in names:
-            map_digest.update(json.dumps([name, _file_hash(root / (name + ".npz"))]).encode())
         caches.append({"directory": str(root), "backend": spec.get("backend"), "model": spec.get("model"),
-                       "manifest_sha256": _file_hash(manifest), "maps_sha256": map_digest.hexdigest(),
+                       "manifest_sha256": _file_hash(manifest),
                        "training_images": names, "has_geometry": geometry, "has_segments": masks})
     return caches, geometry_dirs, has_masks
+
+
+def _hash_evidence_maps(caches):
+    # The native LiDAR fit is independent of the per-view files. Fingerprint
+    # them before fitting image evidence, once its first LiDAR preview is visible.
+    for cache in caches:
+        root = Path(cache["directory"])
+        digest = hashlib.sha256()
+        for name in cache["training_images"]:
+            digest.update(json.dumps([name, _file_hash(root / (name + ".npz"))]).encode())
+        cache["maps_sha256"] = digest.hexdigest()
 
 
 def _evidence_rgb_hash(parser, caches):
@@ -98,7 +104,7 @@ def _evidence_rgb_hash(parser, caches):
 
 
 def build_prior(parser, train_indices, scene_scale, *, voxel_fraction, tolerance_fraction,
-                evidence_dirs, discover, all_evidence_views=False):
+                evidence_dirs, discover, all_evidence_views=False, preview=None):
     """Fit native geometry, optionally add multi-view mask proposals, then verify depth/normals."""
     ids = _train_indices(parser, train_indices)
     caches, geometry_dirs, has_masks = _cache_inputs(evidence_dirs, parser, ids, all_evidence_views=all_evidence_views)
@@ -109,13 +115,20 @@ def build_prior(parser, train_indices, scene_scale, *, voxel_fraction, tolerance
     print(f"Fitting planar patches to {len(parser.points):,} native LiDAR rows.", flush=True)
     prior = fit_lidar_planes(parser.points, scene_scale=float(scene_scale), seed=42,
                              voxel_fraction=voxel_fraction, tolerance_fraction=tolerance_fraction)
+    if preview:
+        preview("lidar", prior)
+    _hash_evidence_maps(caches)
     if discover:
         from nht_plane_discovery import discover_from_images
         prior = discover_from_images(prior, parser, ids, evidence_dir=[Path(c["directory"]) for c in caches],
                                      all_evidence_views=all_evidence_views)
+        if preview:
+            preview("discovered", prior)
     if geometry_dirs:
         prior = refine_with_images(prior, parser, ids, evidence_dir=geometry_dirs,
                                    all_evidence_views=all_evidence_views)
+        if preview:
+            preview("verified", prior)
     prior["evidence_provenance"] = caches
     return prior
 
@@ -139,6 +152,7 @@ def precompute(directory, parser, train_indices, scene_scale, *, voxel_fraction,
         if not preview.is_file() or not preview.stat().st_size:
             raise ValueError(f"Existing prior is missing its plane preview: {preview}")
         caches, _, _ = _cache_inputs(evidence_dirs, parser, ids, all_evidence_views=all_evidence_views)
+        _hash_evidence_maps(caches)
         # A migration can leave the recorded absolute path as a symlink to the new export.
         recorded = [{**c, "directory": str(Path(c["directory"]).resolve())}
                     for c in prior["evidence_provenance"]]
@@ -146,9 +160,23 @@ def precompute(directory, parser, train_indices, scene_scale, *, voxel_fraction,
             raise ValueError(f"Existing prior used different evidence. Choose a fresh output for this fit: {directory}")
         print(f"Reusing validated LiDAR plane prior: {directory}", flush=True)
         return
+    def preview(fit_stage, fitted):
+        # Keep inspectable snapshots separate from the verified directory consumed by training.
+        snapshot = directory.with_name(directory.name + ".live") / "plane_preview.ply"
+        try:
+            if snapshot.parent.is_symlink():
+                raise OSError(f"Refusing to write a plane preview through a symlink: {snapshot.parent}")
+            snapshot.parent.mkdir(parents=True, exist_ok=True)
+            save_plane_preview(snapshot, parser.points, fitted, parser.transform, fit_stage=fit_stage,
+                               source_scene=parser.data_dir)
+        except OSError as exc:
+            print(f"Unable to save {fit_stage} viewer snapshot: {exc}", file=sys.stderr, flush=True)
+            return
+        print(f"Plane preview ({fit_stage}): {snapshot}", flush=True)
+
     prior = build_prior(parser, ids, scene_scale, voxel_fraction=voxel_fraction,
                         tolerance_fraction=tolerance_fraction, evidence_dirs=evidence_dirs, discover=discover,
-                        all_evidence_views=all_evidence_views)
+                        all_evidence_views=all_evidence_views, preview=preview)
     directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory.parent, prefix=".nht-plane-fit-") as temporary:
         stage = Path(temporary) / "prior"

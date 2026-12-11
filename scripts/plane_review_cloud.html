@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Fitted LiDAR planes</title>
+<title>{{CLOUD_TITLE}}</title>
 <style>
 :root{color-scheme:dark;font-family:Inter,system-ui,sans-serif;background:#15191d;color:#f1f4f5}
 *{box-sizing:border-box}body{margin:0}main{max-width:1600px;margin:auto;padding:1rem clamp(1rem,3vw,3rem)}
@@ -13,18 +13,19 @@ input[type=number],button{background:#263137;border:1px solid #63717a;border-rad
 label{display:inline-flex;align-items:center;gap:.45rem}button{cursor:pointer}
 canvas{display:block;width:100%;height:clamp(300px,68vh,900px);background:#101619;border:1px solid #3d474c;border-radius:6px;touch-action:none;cursor:grab}
 canvas:active{cursor:grabbing}footer{justify-content:space-between;color:#c3cccf;padding:.7rem 0;font-size:.9rem}
+html.embedded header{display:none}html.embedded main{padding:.35rem .2rem}html.embedded canvas{height:clamp(240px,70vh,900px)}
 </style>
 </head>
 <body>
 <main>
-<header><h1>Fitted LiDAR planes</h1><a href="index.html">Back to gallery</a></header>
+<header><h1>{{CLOUD_TITLE}}</h1><a href="index.html">Back to gallery</a></header>
 <div class="controls">
 <label>Plane ID <input id="plane" type="number" min="0" step="1" list="ids" placeholder="All planes"><datalist id="ids"></datalist></label>
 <label><input id="unknown" type="checkbox" checked>Show unassigned points</label>
 <label>Point size <input id="size" type="range" min="1" max="8" step=".5" value="2"></label>
 <button id="fit" type="button">Fit view</button>
 </div>
-<canvas id="cloud" aria-label="Interactive 3D preview of measured LiDAR planes" tabindex="0"></canvas>
+<canvas id="cloud" aria-label="{{CLOUD_TITLE}}" tabindex="0"></canvas>
 <footer><span id="status" role="status" aria-live="polite"></span><span>Drag to rotate · Shift-drag to pan · Scroll to zoom</span></footer>
 </main>
 <script id="cloud-metadata" type="application/json">{{CLOUD_METADATA}}</script>
@@ -33,6 +34,7 @@ canvas:active{cursor:grabbing}footer{justify-content:space-between;color:#c3cccf
 "use strict";
 const byId = id => document.getElementById(id);
 function start() {
+  if (window.parent !== window) document.documentElement.classList.add("embedded");
   const meta = JSON.parse(byId("cloud-metadata").textContent);
   const groups = new Map();
   let count = 0;
@@ -41,9 +43,9 @@ function start() {
     count += size;
   }
   const status = byId("status"), canvas = byId("cloud");
-  if (!count) { status.textContent = "The preview contains no LiDAR points."; return; }
+  if (!count) { status.textContent = "The preview contains no points."; return; }
   const gl = canvas.getContext("webgl", {antialias:false});
-  if (!gl) { status.textContent = "WebGL is unavailable. Open plane_preview.ply in a point-cloud viewer."; return; }
+  if (!gl) { status.textContent = "Enable WebGL in your browser to orbit this plane preview."; return; }
   const binary = atob(byId("cloud-points").textContent);
   const bytes = new Uint8Array(binary.length);
   for (let i=0; i<bytes.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -113,7 +115,18 @@ function start() {
     if (plane.value !== "") return groups.get(Number(plane.value)) || {start:0,size:0};
     return unknown.checked ? {start:0,size:count} : {start:unassigned,size:count-unassigned};
   }
-  let focus = [0,0,0], radius = 1, azimuth = -.9, elevation = .48;
+  let focus = [0,0,0], radius = 1, azimuth = meta.cameraLocal ? -Math.PI/2 : -.9, elevation = meta.cameraLocal ? 0 : .48;
+  // Carry the world-space camera through the dashboard's atomically replaced previews.
+  if (window.frameElement?.dataset.pose) {
+    const pose = JSON.parse(window.frameElement.dataset.pose);
+    focus = meta.center.map((c,i) => (pose.focus[i] - c) / meta.worldRadius);
+    radius = pose.radius / meta.worldRadius;
+    azimuth = pose.azimuth; elevation = pose.elevation;
+    if (pose.plane !== "" && groups.has(Number(pose.plane))) plane.value = pose.plane;
+    unknown.checked = pose.unknown; size.value = pose.size;
+  }
+  window.planeViewPose = () => ({focus:focus.map((v,i) => meta.center[i] + v*meta.worldRadius),
+    radius:radius*meta.worldRadius, azimuth, elevation, plane:plane.value, unknown:unknown.checked, size:size.value});
   function axes() {
     const a = Math.cos(azimuth), b = Math.sin(azimuth), c = Math.cos(elevation), d = Math.sin(elevation);
     return {right:[-b,a,0], up:[-d*a,-d*b,c], toward:[c*a,c*b,d]};

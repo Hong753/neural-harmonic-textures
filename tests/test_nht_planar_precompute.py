@@ -12,6 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from nht_planar_precompute import build_prior, load_precomputed, precompute
+from nht_planar_precompute import _hash_evidence_maps
 
 
 class TestPrecomputedPlanarPrior(unittest.TestCase):
@@ -87,6 +88,17 @@ class TestPrecomputedPlanarPrior(unittest.TestCase):
         geometry = self.cache("moge3", {"depth": np.ones((2, 2)), "normal": np.ones((2, 2, 3))})
         stages = []
 
+        def read_snapshot(stage):
+            snapshot = self.root / "prior.live" / "plane_preview.ply"
+            header = snapshot.read_bytes().split(b"end_header\n", 1)[0]
+            self.assertIn(f"comment nht_fit_stage {stage}\n".encode(), header)
+            self.assertIn(f"comment nht_source_scene_json {json.dumps(self.parser.data_dir)}\n".encode(), header)
+
+        def fingerprint(caches):
+            read_snapshot("lidar")
+            self.assertFalse(self.out.exists())
+            _hash_evidence_maps(caches)
+
         def discover(prior, parser, ids, *, evidence_dir, all_evidence_views):
             self.assertEqual(evidence_dir, [masks, geometry])
             self.assertTrue(all_evidence_views)
@@ -94,6 +106,8 @@ class TestPrecomputedPlanarPrior(unittest.TestCase):
             return {**prior, "image_discovery": {"added": 3}}
 
         def verify(prior, parser, ids, *, evidence_dir, all_evidence_views):
+            read_snapshot("discovered")
+            self.assertFalse(self.out.exists())
             self.assertEqual(evidence_dir, [geometry])
             self.assertTrue(all_evidence_views)
             self.assertEqual(prior["image_discovery"]["added"], 3)
@@ -102,8 +116,12 @@ class TestPrecomputedPlanarPrior(unittest.TestCase):
 
         module = SimpleNamespace(discover_from_images=discover)
         with patch.dict(sys.modules, {"nht_plane_discovery": module}), patch(
+                "nht_planar_precompute._hash_evidence_maps", side_effect=fingerprint), patch(
                 "nht_planar_precompute.refine_with_images", side_effect=verify):
             self.make(discover=True, evidence_dirs=[masks, geometry], all_evidence_views=True)
+        read_snapshot("verified")
+        published = (self.out / "plane_preview.ply").read_bytes()
+        self.assertNotIn(b"nht_fit_stage", published.split(b"end_header\n", 1)[0])
         self.assertEqual(stages, ["discover", "verify"])
         prior = self.load()
         self.assertEqual(prior["image_evidence"]["voting_views"], 2)

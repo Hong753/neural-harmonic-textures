@@ -15,6 +15,8 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from plane_review_checkpoints import CheckpointInventory
+from plane_review_camera3d import camera_cloud, camera_inventory
+from plane_review_cloud import LiveCloud, live_page
 from plane_review_layers import LayerStore, SOURCES
 from plane_review_renderer import RendererManager
 from plane_review_renders import RenderInventory
@@ -47,6 +49,7 @@ class GalleryProgress:
     def __init__(self, directory):
         self.directory = directory
         self.layers = LayerStore(directory.parent, directory)
+        self.cloud = LiveCloud(directory.parent, directory)
         self.lock = Lock()
         self.next_scan = 0.0
         self.data = None
@@ -62,11 +65,25 @@ class GalleryProgress:
                     stages[backend], expected = model_progress(root / backend)
                     if total is None:
                         total = expected
-                camera = (self.directory / "index.html").is_file()
-                cloud = (self.directory / "cloud.html").is_file()
+                exported = (self.directory / "index.html").is_file()
+                has_images = any(stage["count"] > 0 for stage in stages.values())
+                cloud = self.cloud.status()
+                try:
+                    projections = self.layers.inventory("lidar")
+                    projection_status = {"count": len(projections["items"]), "complete": projections["complete"],
+                                         "stage": projections.get("stage"), "available": bool(projections["items"])}
+                except (ValueError, KeyError, OSError) as exc:
+                    projection_status = {"count": 0, "complete": False, "available": False,
+                                         "error": f"Could not read plane projections: {exc}"}
+                has_projections = projection_status["available"]
+                camera_ready = has_images or has_projections or exported
                 stages.update(prior={"complete": (root / "prior/prior_manifest.json").is_file()},
-                              gallery={"complete": camera}, cloud={"complete": cloud})
-                self.data = {"total_views": total, "stages": stages, "camera_ready": camera, "cloud_ready": cloud}
+                              gallery={"available": camera_ready, "complete": exported},
+                              projections=projection_status,
+                              cloud={"available": cloud["ready"], "stage": cloud["stage"],
+                                     "complete": cloud["stage"] in ("final", "gallery")})
+                self.data = {"total_views": total, "stages": stages, "camera_ready": camera_ready,
+                             "cloud_ready": cloud["ready"], "gallery_export_ready": exported}
                 self.next_scan = monotonic() + 2
             return self.data
 
@@ -94,14 +111,14 @@ class ReviewHandler(SimpleHTTPRequestHandler):
 
     def log_request(self, code="-", size="-"):
         path = urlsplit(self.path).path
-        poll = path in ("/_status.json", "/api/reconstruction", "/api/renders") or path.endswith("/views")
+        poll = path in ("/_status.json", "/api/reconstruction", "/api/renders", "/api/cloud/status") or path.endswith("/views")
         if code != 200 or not poll:
             super().log_request(code, size)
 
     def end_headers(self):
         path = urlsplit(self.path).path
         if (path in ("/", "/index.html", "/camera", "/camera/", "/cloud.html", "/review-data.js", "/_status.json")
-                or path.startswith(("/prior/", "/api/", "/reconstruction", "/renders"))):
+                or path.startswith(("/prior/", "/api/", "/reconstruction", "/renders", "/camera/", "/pixelwise-3d"))):
             self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
@@ -111,6 +128,9 @@ class ReviewHandler(SimpleHTTPRequestHandler):
                 if parts[1:] == ["views"]:
                     data = self.progress.layers.inventory(parts[0])
                     return self.reply(json.dumps(data).encode(), "application/json")
+                if len(parts) == 3 and parts[0] == "pixelwise" and parts[2] == "cloud":
+                    if len(parts[1]) == 64 and all(c in "0123456789abcdef" for c in parts[1]):
+                        return self.reply(camera_cloud(self.progress.layers, parts[1]), "text/html; charset=utf-8")
                 if (len(parts) == 3 and parts[2] in ("rgb", "prior") and len(parts[1]) == 64
                         and all(c in "0123456789abcdef" for c in parts[1])):
                     body, mime = self.progress.layers.asset(*parts)
@@ -124,10 +144,13 @@ class ReviewHandler(SimpleHTTPRequestHandler):
 
     def send_head(self):
         path = urlsplit(self.path).path
-        pages = {"/reconstruction": "plane_review_reconstruction.html", "/renders": "plane_review_renders.html"}
+        pages = {"/reconstruction": "plane_review_reconstruction.html", "/renders": "plane_review_renders.html",
+                 "/camera": "plane_review_camera_live.html", "/pixelwise-3d": "plane_review_camera3d.html"}
         page = pages.get(path.rstrip("/"))
         if page:
             return self.reply((TEMPLATES / page).read_bytes(), "text/html; charset=utf-8")
+        if path == "/api/pixelwise-3d/views":
+            return self.reply(json.dumps(camera_inventory(self.progress.layers)).encode(), "application/json")
         if path == "/api/reconstruction":
             data = {"scene": self.runs.scene, "checkpoints": self.runs.checkpoints.list(),
                     "renderer": self.runs.renderer.status()}
@@ -155,17 +178,27 @@ class ReviewHandler(SimpleHTTPRequestHandler):
             return self.layer_api(parts[2:])
         if len(parts) == 2 and parts[0] == "prior" and parts[1] in SOURCES:
             return self.reply((TEMPLATES / "plane_review_layer.html").read_bytes(), "text/html; charset=utf-8")
-        if path in ("/camera", "/camera/", "/cloud.html"):
+        if path == "/cloud.html":
+            return self.reply(live_page(), "text/html; charset=utf-8")
+        if path == "/api/cloud/status":
+            return self.reply(json.dumps(self.progress.cloud.status()).encode(), "application/json")
+        if path == "/api/cloud/view":
+            try:
+                return self.reply(self.progress.cloud.page(), "text/html; charset=utf-8")
+            except FileNotFoundError:
+                return self.reply(b"Waiting for the first fitted point cloud.", "text/plain", 404)
+            except (ValueError, OSError) as exc:
+                self.log_error("Could not read fitted plane cloud: %s", exc)
+                return self.reply(b"Could not read the fitted point cloud.", "text/plain", 422)
+        if path.rstrip("/") == "/camera/export":
             directory = self.progress.directory
-            page = "cloud.html" if path == "/cloud.html" else "index.html"
-            if not (directory / page).is_file():
-                return self.reply((TEMPLATES / "plane_review_wait.html").read_bytes(), "text/html; charset=utf-8")
-            if page == "index.html":
-                template = (TEMPLATES / "plane_review.html" if (directory / ".nht-plane-review").is_file()
-                            else directory / page)
-                html = template.read_bytes().replace(b"<head>", b'<head><base href="/">', 1)
-                return self.reply(html, "text/html; charset=utf-8")
-        if path in ("/cloud.html", "/review-data.js"):
+            if not (directory / "index.html").is_file():
+                return self.reply(b"The static camera export is unavailable.", "text/plain", 404)
+            template = (TEMPLATES / "plane_review.html" if (directory / ".nht-plane-review").is_file()
+                        else directory / "index.html")
+            html = template.read_bytes().replace(b"<head>", b'<head><base href="/">', 1)
+            return self.reply(html, "text/html; charset=utf-8")
+        if path == "/review-data.js":
             del self.headers["If-Modified-Since"]
         return super().send_head()
 
@@ -263,6 +296,8 @@ def main():
         url = f"http://{host}:{listener.server_port}"
         print(f"Open scene dashboard: {url}/", flush=True)
         print(f"Serving {directory}", flush=True)
+        print(f"Camera comparison: {url}/camera/  |  Camera planes in 3D: {url}/pixelwise-3d/", flush=True)
+        print(f"Scene-wide LiDAR planes: {url}/cloud.html  |  Camera projections: {url}/prior/lidar/", flush=True)
         print(f"Reconstruction: {url}/reconstruction/  |  Saved renders: {url}/renders/", flush=True)
         print(f"Interactive renderer uses GPU {renderer.gpu} and port {viewer_port} when a checkpoint is loaded.", flush=True)
 

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fitted LiDAR planes</title>
+<style>
+:root {color-scheme:dark;font:16px/1.5 Inter,system-ui,sans-serif;background:#15191d;color:#f1f4f5}
+* {box-sizing:border-box} body {margin:0} main {max-width:1600px;margin:auto;padding:1rem clamp(1rem,3vw,3rem)}
+nav {display:flex;flex-wrap:wrap;gap:.4rem 1.3rem} a {color:#a5dfd2;text-underline-offset:.2em}
+h1 {font-size:clamp(1.45rem,3vw,2rem);margin:1rem 0 .3rem} p {margin:.4rem 0;color:#c6cfd2}
+iframe {width:100%;height:78vh;min-height:420px;border:0;margin-top:.5rem}
+</style>
+</head>
+<body>
+<main>
+  <nav><a href="/">← Scene dashboard</a><a href="/pixelwise-3d/">Orbit a camera’s predicted planes</a>
+  <a href="/prior/sam3/">SAM 3 masks</a><a href="/prior/pixelwise/">PixelwisePlanarity masks</a></nav>
+  <h1>Fitted LiDAR planes</h1>
+  <p id="phase" role="status">Checking the LiDAR fit…</p>
+  <iframe id="viewer" title="Orbit and filter fitted LiDAR planes" hidden></iframe>
+</main>
+<script>
+const frame = document.getElementById("viewer"), status = document.getElementById("phase");
+const phases = {
+  lidar:"LiDAR fit · geometric patches",
+  discovered:"After multi-view plane discovery",
+  verified:"After depth and normal verification",
+  staged:"Fitted LiDAR planes from the latest staged sample",
+  final:"Final fitted LiDAR planes",
+  gallery:"Saved fitted LiDAR planes",
+  fitting:"LiDAR fit snapshot"
+};
+let shown = null;
+async function update() {
+  try {
+    const state = await fetch("/api/cloud/status", {cache:"no-store"});
+    if (!state.ok) throw new Error("Could not read the fit status.");
+    const {ready, version, stage} = await state.json();
+    if (!ready) {
+      status.textContent = "The fit has not written a LiDAR plane sample yet. Camera priors above open as their maps arrive.";
+      if (shown) { frame.hidden = true; frame.removeAttribute("srcdoc"); delete frame.dataset.pose; shown = null; }
+    } else {
+      if (version !== shown) {
+        const response = await fetch("/api/cloud/view?v=" + encodeURIComponent(version), {cache:"no-store"});
+        if (!response.ok) throw new Error("The plane sample could not be opened. Checking again…");
+        const html = await response.text();
+        const pose = frame.contentWindow?.planeViewPose?.();
+        if (pose) frame.dataset.pose = JSON.stringify(pose);
+        frame.srcdoc = html;
+        frame.hidden = false;
+        shown = version;
+      }
+      status.textContent = phases[stage] || "Fitted plane preview";
+    }
+  } catch (err) {
+    status.textContent = err.message + (shown ? " Showing the last loaded sample." : "");
+  }
+  setTimeout(update, 5000);
+}
+update();
+</script>
+</body>
+</html>

@@ -1,6 +1,5 @@
 """Read individual prepared camera priors, including atomically published maps from an active export."""
 
-import hashlib
 from io import BytesIO
 import json
 import os
@@ -11,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 from build_plane_review import class_mask, inside, moge_previews, pixel_overlay, prompt_color
+from plane_review_projections import ProjectionStore, view_id as _view_id
 
 
 # The exporter directory and the matching field in published review-data.js.
@@ -21,10 +21,6 @@ SOURCES = {
     "normals": ("moge3", "mogeNormal"),
     "lidar": (None, "projection"),
 }
-
-
-def _view_id(name):
-    return hashlib.sha256(name.encode("utf-8")).hexdigest()
 
 
 def _published_maps(root):
@@ -64,6 +60,7 @@ class LayerStore:
         self.review = Path(review).resolve()
         self.lock = Lock()
         self.indices = {}
+        self.projections = ProjectionStore(self.cache)
 
     def _index(self, layer):
         """Return metadata and id lookup. Manifests change on atomic publication."""
@@ -119,7 +116,16 @@ class LayerStore:
         return None
 
     def inventory(self, layer):
+        if layer == "lidar":
+            native = self.projections.inventory()
+            if native is not None:
+                return native
         index = self._index(layer)
+        if layer == "lidar" and (index is None or not any(frame.get("projection") for frame in index[2].values())):
+            pairs = self.projections.pairs()
+            if pairs:
+                items = [{"id": key, "name": name} for key, (name, _) in pairs.items()]
+                return {"items": items, "total": None, "complete": False, "stage": "projected"}
         if index is None:
             return {"items": [], "total": None, "complete": False}
         path, spec, frames = index
@@ -133,6 +139,8 @@ class LayerStore:
             items = [{"id": key, "name": f["name"]} for key, f in frames.items() if f["name"] in ready]
             complete = path.name == "manifest.json" and len(items) == len(frames)
         inventory = {"items": items, "total": len(frames), "complete": complete}
+        if layer == "lidar" and complete:
+            inventory["stage"] = "published"
         if layer == "sam3":
             inventory["prompts"] = [{"name": name, "color": list(prompt_color(name))} for name in spec["prompts"]]
         return inventory
@@ -140,7 +148,14 @@ class LayerStore:
     def asset(self, layer, view_id, kind):
         if kind not in ("rgb", "prior"):
             raise FileNotFoundError(kind)
+        if layer == "lidar":
+            try:
+                return self.projections.asset(view_id, kind)
+            except FileNotFoundError:
+                pass
         index = self._index(layer)
+        if layer == "lidar" and (index is None or not index[2].get(view_id, {}).get("projection")):
+            return self.projections.paired_asset(view_id, kind)
         if index is None or view_id not in index[2]:
             raise FileNotFoundError(view_id)
         path, spec, frames = index

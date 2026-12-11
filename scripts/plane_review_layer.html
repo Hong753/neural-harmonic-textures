@@ -75,7 +75,7 @@
       el("legend").textContent = legend;
       document.title = title + " · Plane priors";
       let items = [], selection = "", requested = new URL(location.href).searchParams.get("camera");
-      let planned = null, complete = false;
+      let planned = null, complete = false, revision = "", shownRevision = "";
 
       function loadImage(kind, view) {
         const target = el(kind), img = new Image(), status = document.createElement("p");
@@ -93,7 +93,8 @@
           retry.onclick = () => loadImage(kind, view);
           status.append(retry);
         };
-        img.src = api + "/" + encodeURIComponent(view.id) + "/" + kind;
+        img.src = api + "/" + encodeURIComponent(view.id) + "/" + kind +
+          (kind === "prior" && revision ? "?" + new URLSearchParams({v: revision}) : "");
       }
 
       function show(index) {
@@ -109,16 +110,21 @@
           selection = "";
           picker.selectedIndex = -1;
           if (complete) {
-            el("empty").textContent = requested ? "No published view for " + requested + ". Choose another camera." : "No views were exported.";
+            el("empty").textContent = requested ? "No result for " + requested + ". Choose another camera." : "No views were exported.";
           } else {
             el("empty").textContent = requested ? "Waiting for camera " + requested + "." :
-              (layer === "lidar" ? "Waiting for the fitted plane projections." : "Waiting for the first exported view.");
+              (layer === "lidar" ? "The first projection needs a fitted LiDAR plane sample and a registered camera." : "Waiting for the first camera map.");
           }
           return;
         }
         picker.value = view.id;
-        if (selection === view.id) return;
+        if (selection === view.id) {
+          if (shownRevision !== revision) loadImage("prior", view);
+          shownRevision = revision;
+          return;
+        }
         selection = view.id;
+        shownRevision = revision;
         requested = view.name;
         const here = new URL(location.href);
         here.searchParams.set("camera", view.name);
@@ -126,6 +132,12 @@
         const related = el("related"), label = document.createElement("span");
         label.textContent = "Same camera";
         related.replaceChildren(label);
+        if (layer === "pixelwise") {
+          const link = document.createElement("a");
+          link.href = "/pixelwise-3d/?" + new URLSearchParams({camera: view.name});
+          link.textContent = "Orbit these camera planes in 3D";
+          related.append(link);
+        }
         for (const [key, [name]] of Object.entries(layers)) {
           if (key === layer) continue;
           const link = document.createElement("a");
@@ -165,6 +177,12 @@
             picker.replaceChildren(options);
           }
           complete = data.complete === true;
+          revision = data.revision || "";
+          if (layer === "lidar" && data.stage) {
+            const phases = {lidar: "Initial LiDAR fit", discovered: "After multiview discovery",
+              verified: "After depth and normal verification", staged: "Fitted preview", final: "Final LiDAR fit"};
+            el("legend").textContent = (phases[data.stage] || "Saved projections") + " · " + legend;
+          }
           planned = Number.isInteger(data.total) ? data.total : null;
           if (layer === "sam3" && el("prompts").hidden && data.prompts?.length) {
             for (const prompt of data.prompts) {
@@ -178,7 +196,7 @@
           picker.disabled = !items.length;
           show(requested ? items.findIndex(view => view.name === requested) : (items.length ? 0 : -1));
           el("connection").textContent = "";
-          if (complete) return;
+          if (complete && layer !== "lidar") return;
         } catch {
           el("connection").textContent = "Waiting to reconnect to the prior server…";
         }

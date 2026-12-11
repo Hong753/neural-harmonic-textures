@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>PixelwisePlanarity in 3D</title>
+  <style>
+    :root{color-scheme:dark;font:16px/1.5 Inter,system-ui,sans-serif;color:#eef2f3;background:#111518}
+    *{box-sizing:border-box}body{max-width:1600px;margin:auto;padding:1rem clamp(1rem,3vw,3rem)}
+    nav,.controls{display:flex;gap:.8rem 1.3rem;align-items:center;flex-wrap:wrap}
+    a{color:#a5dfd2}h1{font-size:clamp(1.5rem,3vw,2rem);margin:.7rem 0}
+    select,button{font:inherit;color:inherit;background:#22282d;border:1px solid #485357;padding:.35rem .6rem;border-radius:4px}
+    select{max-width:100%}#status{color:#b5c1c8}iframe{width:100%;height:85vh;min-height:400px;border:0}
+    [hidden],#status:empty{display:none}
+  </style>
+</head><body>
+  <nav><a href="/">Scene dashboard</a><a href="/cloud.html">Fitted LiDAR planes</a><a id="mask" href="/prior/pixelwise/">2D plane masks</a></nav>
+  <h1>PixelwisePlanarity in 3D</h1>
+  <p>Each view uses that camera’s predicted depth and local segment IDs. Colors match its 2D plane overlay.</p>
+  <div class="controls"><label for="camera">Camera</label><select id="camera" disabled></select>
+    <button id="prev" aria-label="Previous camera" disabled>←</button>
+    <button id="next" aria-label="Next camera" disabled>→</button></div>
+  <p id="status" role="status">Checking for camera maps…</p>
+  <iframe id="cloud" title="Camera-local 3D segments" hidden></iframe>
+  <script>
+    const el = id => document.getElementById(id), picker = el("camera"), frame = el("cloud");
+    let items = [], shown = "", requested = new URL(location.href).searchParams.get("camera"), generation = 0;
+    async function show() {
+      const i = picker.selectedIndex, view = items[i];
+      el("prev").disabled = i < 1;
+      el("next").disabled = i < 0 || i >= items.length - 1;
+      if (!view || shown === view.id) return;
+      shown = view.id;
+      requested = view.name;
+      const version = ++generation;
+      const query = "?" + new URLSearchParams({camera: view.name});
+      history.replaceState(null, "", query);
+      el("mask").href = "/prior/pixelwise/" + query;
+      frame.hidden = true;
+      frame.removeAttribute("srcdoc");
+      el("status").textContent = "Loading " + view.name + "…";
+      try {
+        const response = await fetch("/api/prior/pixelwise/" + view.id + "/cloud", {cache:"no-store"});
+        if (!response.ok) throw new Error("Camera geometry unavailable (HTTP " + response.status + ").");
+        const body = await response.text();
+        if (version !== generation) return;
+        frame.srcdoc = body;
+        frame.hidden = false;
+        el("status").textContent = "";
+      } catch (error) {
+        if (version !== generation) return;
+        el("status").textContent = error.message;
+        shown = "";
+      }
+    }
+    function move(delta) {
+      picker.selectedIndex += delta;
+      show();
+    }
+    picker.onchange = show;
+    el("prev").onclick = () => move(-1);
+    el("next").onclick = () => move(1);
+    async function update() {
+      try {
+        const response = await fetch("/api/pixelwise-3d/views", {cache:"no-store"});
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        const changed = data.items.length !== items.length || data.items.some((v,i) => v.id !== items[i].id);
+        if (changed) {
+          items = data.items;
+          picker.replaceChildren(...items.map(v => new Option(v.name, v.id)));
+          const i = requested ? items.findIndex(v => v.name === requested) : 0;
+          picker.selectedIndex = i;
+          if (i < 0) {
+            ++generation;
+            frame.hidden = true;
+            shown = "";
+          }
+        }
+        picker.disabled = !items.length;
+        if (!items.length || picker.selectedIndex < 0) {
+          el("prev").disabled = el("next").disabled = true;
+          el("status").textContent = data.archive_only ? "This gallery contains 2D overlays only. Open the cache with its saved camera depth maps to inspect 3D." :
+            requested ? "Waiting for the depth and segment map for " + requested + "." : "Waiting for the first PixelwisePlanarity depth and segment map.";
+        } else await show();
+      } catch {
+        el("status").textContent = "Reconnecting to the scene dashboard…";
+      }
+      setTimeout(update, 5000);
+    }
+    update();
+  </script>
+</body></html>

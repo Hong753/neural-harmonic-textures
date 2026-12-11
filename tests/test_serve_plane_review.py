@@ -36,7 +36,8 @@ class TestLiveReview(unittest.TestCase):
             state = GalleryProgress(review).snapshot()
             self.assertTrue(state["stages"]["sam3"]["complete"])
             self.assertTrue(state["stages"]["prior"]["complete"])
-            self.assertFalse(state["camera_ready"] or state["cloud_ready"])
+            self.assertTrue(state["camera_ready"])
+            self.assertFalse(state["gallery_export_ready"] or state["cloud_ready"])
 
     def test_same_urls_before_and_after_publication(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -76,17 +77,20 @@ class TestLiveReview(unittest.TestCase):
                         self.assertIn(f'href="/prior/{layer}/"'.encode(), dashboard)
                         self.assertTrue(fetch(f"/prior/{layer}/"))
                         self.assertEqual(json.loads(fetch(f"/api/prior/{layer}/views"))["items"], [])
-                    self.assertIn(b"Preparing plane priors", fetch("/camera/"))
-                    self.assertIn(b"Preparing plane priors", fetch("/cloud.html"))
+                    self.assertIn(b"/api/prior/", fetch("/camera/"))
+                    self.assertIn(b"/api/cloud/status", fetch("/cloud.html"))
+                    self.assertIn(b"/api/pixelwise-3d/views", fetch("/pixelwise-3d/"))
+                    self.assertEqual(json.loads(fetch("/api/pixelwise-3d/views"))["items"], [])
                     self.assertFalse(json.loads(fetch("/_status.json"))["cloud_ready"])
                     self.assertFalse(directory.exists())
                     directory.mkdir()
                     (directory / "index.html").write_text("First published page")
-                    self.assertEqual(fetch("/camera/"), b"First published page")
+                    self.assertEqual(fetch("/camera/export/"), b"First published page")
+                    self.assertIn(b"/api/prior/", fetch("/camera/"))
                     self.assertEqual(fetch("/"), dashboard)
-                    self.assertIn(b"Preparing plane priors", fetch("/cloud.html"))
                     (directory / "cloud.html").write_text("Published 3D cloud")
-                    self.assertEqual(fetch("/cloud.html"), b"Published 3D cloud")
+                    self.assertEqual(json.loads(fetch("/api/cloud/status"))["stage"], "gallery")
+                    self.assertEqual(fetch("/api/cloud/view"), b"Published 3D cloud")
                 finally:
                     server.shutdown()
 
