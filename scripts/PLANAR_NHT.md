@@ -78,6 +78,10 @@ python -m http.server 8096 --bind 0.0.0.0 \
 Select `table` and filter to matching views to inspect desks. Compare the
 photograph and SAM 3 mask against the class-agnostic PixelwisePlanarity
 overlay and the fitted LiDAR planes projected into the same camera.
+The MoGe-3 panels show its original predicted metric camera depth and
+OpenCV camera-space normals. Depth brightness uses the displayed per-image
+range. Black marks invalid pixels. The gallery can recover a shared
+geometry cache from the fitted prior, or accept its path through `--moge`.
 The SAM 3 colors identify text prompts. The projected and 3D colors
 identify geometric plane IDs. One table mask can cover several planes.
 Gray 3D samples have weak or unknown support. The cloud viewer supports
@@ -106,23 +110,55 @@ python scripts/nht_planar_precompute.py --source /data/colmap_scenes/orange_offi
   --evidence "$SAM3_CACHE" --evidence "$MOGE_CACHE" --discover --output "$NEW_PRIOR"
 ```
 
-Inspect the accepted planes before starting the 120k run. Select a fresh
-training result directory and pass the prior explicitly.
+### Train with MoGe-3 as a geometry prior
+
+Once the inspected prior exists, use the `planar-moge` arm to supervise
+Gaussian geometry with rendered depth and surface normals. It reads the
+MoGe-3 cache recorded in the prior, including a compatible cache reused
+from an earlier layout run.
 
 ```bash
 source /opt/anaconda3/etc/profile.d/conda.sh &&
 conda activate nht-a100 &&
 cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
 SOURCE=/data/colmap_scenes/orange_office \
-PLANE_PRIOR_DIR=/data/nht_cache/orange_office/planargs_96/prior \
-RESULT_DIR=/data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/planar_planargs \
-bash scripts/train_a100_orange4f.sh planar 4
+bash scripts/train_a100_orange4f.sh planar-moge 4
 ```
 
-The cache must match the training scan, camera geometry, native point order,
-training split and fit settings. The original `continuous` checkpoint has
-only the geometry learned by that run. A fresh `planar` run reads the new
-prior at initialization.
+The default Orange Office prior is `/data/nht_cache/orange_office/planargs_96/prior`.
+`PLANE_PRIOR_DIR` selects another prepared prior and `MOGE_CACHE` can
+supply a separately exported geometry cache. The new run writes to
+`/data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/planar-moge`.
+For a comparison with only the fitted-plane constraints, pass the same
+`PLANE_PRIOR_DIR` and a fresh `RESULT_DIR` to the `planar` arm.
+
+* Each selected training camera's predicted optical-axis depths are scaled
+  to normalized world units using visible native LiDAR. The target mask
+  keeps pixels near measured, agreeing surfaces and removes local conflicts
+  and silhouettes. The same recipe covers supported nonplanar surfaces.
+* Starting at update 1,001, every eighth RGB update gets an additional
+  geometry backward pass for one calibrated training camera. The loss
+  ramps over 2,000 updates. Geometry supervision stops at the 12k-update
+  color-only phase. Fixed centers during the initial 7k still permit
+  shape and opacity updates. Auxiliary cameras are shuffled independently.
+* The fused NHT shader supplies the usual RGB loss. The auxiliary gsplat
+  pass renders expected ray-hit distance and converts it to camera-z
+  on a grid up to 384 pixels on the long side. Gradients pass through a
+  robust log-depth loss (weight 0.02) and the angle agreement of surface
+  normals derived from the rendered depth (weight 0.01). Both use
+  well-covered pixels. The normal stencil excludes depth boundaries.
+  `MOGE_EVERY`, `MOGE_MAX_SIDE`, `MOGE_DEPTH_WEIGHT`, and
+  `MOGE_NORMAL_WEIGHT` configure these experimental defaults.
+* `moge_geometry.json` records accepted and rejected target cameras and
+  their LiDAR scale and support. `stats/moge_updates.jsonl` records the
+  image, valid depth/normal pixels and losses on each scheduled update.
+  A progress line containing `MoGe=` indicates an applied geometry loss.
+
+To rebuild an already prepared gallery with the MoGe panels before training,
+run `python scripts/build_plane_review.py --cache /data/nht_cache/orange_office/planargs_96`.
+To check the installed CUDA kernel's depth backward pass on the selected
+A100, run `CUDA_VISIBLE_DEVICES=4 python tests/test_nht_prior_depth_render.py -v`.
 
 ### Train a LiDAR-only comparison on Orange Office
 

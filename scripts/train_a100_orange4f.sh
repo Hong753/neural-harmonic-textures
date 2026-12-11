@@ -3,14 +3,15 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 arm="${1:-}"
-usage='Usage: bash scripts/train_a100_orange4f.sh fixed|discrete|continuous|planar [GPU_ID]'
+usage='Usage: bash scripts/train_a100_orange4f.sh fixed|discrete|continuous|planar|planar-moge [GPU_ID]'
 if (( $# > 2 )); then echo "$usage" >&2; exit 2; fi
-export NHT_LIDAR_PLANES=0
+export NHT_LIDAR_PLANES=0 NHT_MOGE_SUPERVISION=0
 case "$arm" in
     fixed)      slot=0; export POSITION_POLICY=fixed ;;
     discrete)   slot=1; export POSITION_POLICY=fixed-split ;;
     continuous) slot=2; export POSITION_POLICY=warmup-split ;;
     planar)     slot=0; export POSITION_POLICY=warmup-split NHT_LIDAR_PLANES=1 ;;
+    planar-moge) slot=0; export POSITION_POLICY=warmup-split NHT_LIDAR_PLANES=1 NHT_MOGE_SUPERVISION=1 ;;
     *) echo "$usage" >&2; exit 2 ;;
 esac
 
@@ -32,6 +33,10 @@ export GPU="$gpu"
 
 export SOURCE="${SOURCE:-/data/colmap_scenes/orange4f}"
 scene_name="$(basename "$SOURCE")"
+if [[ "$arm" == planar-moge ]]; then
+    prior_root="${PLANE_CACHE:-/data/nht_cache/$scene_name/${PLANE_PROMPT_SET:-planargs}_${VIEWS:-96}}"
+    export PLANE_PRIOR_DIR="${PLANE_PRIOR_DIR:-$prior_root/prior}"
+fi
 out="${OUTPUT_ROOT:-/data/3dgs_outputs/$scene_name/3dgs_finetuning/a100_nht_native120k}"
 export RESULT_DIR="${RESULT_DIR:-$out/$arm}"
 unset LIDAR_PLY INIT_CAP CAP_MAX

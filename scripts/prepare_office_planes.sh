@@ -63,6 +63,7 @@ setup_model moge3 moge.model.v3
 python scripts/prepare_nht_plane_evidence.py --backend moge3 "${moge_args[@]}" "${shared[@]}" \
     --output "$moge_cache"
 evidence+=(--evidence "$moge_cache")
+review_args+=(--moge "$moge_cache")
 
 if [[ "${WITH_PIXELWISE:-0}" == 1 ]]; then
     setup_model pixelwise pxwplanar.inference.planarity.moge_inference

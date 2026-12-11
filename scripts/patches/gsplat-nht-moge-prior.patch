@@ -1,0 +1,18 @@
+--- a/examples/simple_trainer_nht.py
++++ b/examples/simple_trainer_nht.py
+@@ -1406,6 +1406,15 @@
+             loss.backward()
+
+             desc = f"loss={loss.item():.3f}| "
++            moge_prior_fn = getattr(self, "moge_prior_loss", None)
++            if moge_prior_fn is not None and not in_color_refine:
++                # Accumulate geometry gradients after freeing the RGB backward buffers.
++                moge_term = moge_prior_fn(step)
++                if moge_term is not None:
++                    moge_term.backward()
++                    loss = loss.detach() + moge_term.detach()
++                    desc = f"loss={loss.item():.3f}| MoGe={moge_term.detach().item():.5f}| "
++                del moge_term
+             if cfg.depth_loss:
+                 desc += f"depth loss={depthloss.item():.6f}| "
+             if cfg.normal_loss:

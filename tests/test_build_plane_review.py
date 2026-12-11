@@ -104,6 +104,49 @@ class TestReviewExport(unittest.TestCase):
             build_review(self.cache)
         self.assertEqual(self.data(out), current)
 
+    def test_moge_geometry_predictions_and_recorded_shared_cache(self):
+        external = Path(self.tmp.name) / "external-moge3"
+        spec = self.store(external, "moge3", 1)
+        spec.update(camera_convention="opencv", depth_convention="camera_z_metres")
+        (external / "manifest.json").write_text(json.dumps(spec))
+        name = spec["images"][0]
+        target = external / (name + ".npz")
+        target.parent.mkdir()
+        valid = np.ones((8, 16), np.bool_)
+        valid[0, 0] = False
+        depth = np.linspace(1, 4, valid.size, dtype=np.float32).reshape(valid.shape)
+        depth[0, 1] = np.nan
+        normal = np.zeros((*valid.shape, 3), np.float16)
+        normal[..., 0] = 1
+        normal[0, 2] = 0
+        np.savez(target, valid=valid, depth=depth, normal=normal)
+        out = build_review(self.cache, moge=external)
+        frames = self.data(out)["frames"]
+        frame = frames[0]
+        self.assertNotIn("mogeDepth", frames[1])
+        self.assertNotIn("mogeNormal", frames[1])
+        np.testing.assert_allclose(frame["mogeDepthRange"], np.percentile(depth.ravel()[2:], [2, 98]))
+        with Image.open(out / frame["mogeNormal"]) as image:
+            pixels = np.array(image)
+            np.testing.assert_array_equal(pixels[0, 0], [0, 0, 0])
+            np.testing.assert_array_equal(pixels[0, 2], [0, 0, 0])
+            np.testing.assert_array_equal(pixels[0, 3], [255, 128, 128])
+        with Image.open(out / frame["mogeDepth"]) as image:
+            pixels = np.array(image)
+            self.assertEqual(pixels[0, 0], 0)
+            self.assertEqual(pixels[0, 1], 0)
+            self.assertEqual(pixels[0, 2], 32)
+            self.assertEqual(pixels[-1, -1], 255)
+        prior = self.cache / "prior"
+        prior.mkdir()
+        (prior / "planar_summary.json").write_text(json.dumps({
+            "evidence_provenance": [{"directory": str(external), "backend": "moge3"}]}))
+        self.assertEqual(self.data(build_review(self.cache))["frames"], frames)
+        spec["source_scene"] = str(self.model)
+        (external / "manifest.json").write_text(json.dumps(spec))
+        with self.assertRaisesRegex(ValueError, "different scenes"):
+            build_review(self.cache)
+
     def test_frame_escape_changed_calibration_and_foreign_output(self):
         output = self.cache / "review"
         output.mkdir()

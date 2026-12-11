@@ -83,6 +83,12 @@
     <figure id="lidar-panel"><figcaption class="card-head"><strong id="lidar-title">Fitted LiDAR planes</strong><span>Colors show 3D plane IDs</span></figcaption>
       <div class="surface"><img id="lidar" alt="LiDAR plane labels projected onto this training photograph"><p class="state" id="lidar-state"></p></div>
     </figure>
+    <figure id="depth-panel"><figcaption class="card-head"><strong>MoGe-3 predicted depth</strong><span id="depth-range"></span></figcaption>
+      <div class="surface"><img id="depth" alt="Predicted camera-z depth, increasing from dark gray to white. Black pixels are invalid."><p class="state" id="depth-state"></p></div>
+    </figure>
+    <figure id="normal-panel"><figcaption class="card-head"><strong>MoGe-3 predicted normals</strong><span>RGB encodes camera X, Y, Z · black is invalid</span></figcaption>
+      <div class="surface"><img id="normal" alt="Predicted OpenCV camera-space normals, with each RGB channel mapping minus one through plus one."><p class="state" id="normal-state"></p></div>
+    </figure>
   </main>
   <script src="review-data.js"></script>
   <script>
@@ -172,6 +178,12 @@
         showPicture("rgb", f.rgb, "No RGB image saved.");
         showPicture("pw", f.pixelwise, "No PixelwisePlanarity overlay for this view.");
         showPicture("lidar", f.projection, "No LiDAR projection for this view.");
+        showPicture("depth", f.mogeDepth, "No MoGe-3 prediction for this view.");
+        showPicture("normal", f.mogeNormal, "No MoGe-3 prediction for this view.");
+        const span = f.mogeDepthRange;
+        el("depth-range").textContent = span
+          ? "Dark → light · " + span.map(v => Number(v.toPrecision(3))).join("–") + " m (P2–P98) · black is invalid"
+          : f.mogeDepth ? "No valid depth pixels" : "";
         base.hidden = false;
         base.onerror = () => { base.hidden = true; el("mask-state").textContent = "RGB image could not be loaded."; };
         base.src = f.rgb;
@@ -235,6 +247,8 @@
       if (data.projectionLabel) el("lidar-title").textContent = data.projectionLabel;
       el("pw-panel").hidden = !frames.some(f => f.pixelwise);
       el("lidar-panel").hidden = !frames.some(f => f.projection);
+      el("depth-panel").hidden = !frames.some(f => f.mogeDepth);
+      el("normal-panel").hidden = !frames.some(f => f.mogeNormal);
       el("toolbar").hidden = false;
       updateViews();
     })();

@@ -37,6 +37,14 @@ if [[ "${NHT_LIDAR_PLANES:-0}" == 1 ]]; then
         done
     fi
 fi
+if [[ "${NHT_MOGE_SUPERVISION:-0}" == 1 ]]; then
+    extra_args+=(--moge-supervision)
+    [[ -z "${MOGE_CACHE:-}" ]] || extra_args+=(--moge-cache "$MOGE_CACHE")
+    [[ -z "${MOGE_EVERY:-}" ]] || extra_args+=(--moge-every "$MOGE_EVERY")
+    [[ -z "${MOGE_MAX_SIDE:-}" ]] || extra_args+=(--moge-max-side "$MOGE_MAX_SIDE")
+    [[ -z "${MOGE_DEPTH_WEIGHT:-}" ]] || extra_args+=(--moge-depth-weight "$MOGE_DEPTH_WEIGHT")
+    [[ -z "${MOGE_NORMAL_WEIGHT:-}" ]] || extra_args+=(--moge-normal-weight "$MOGE_NORMAL_WEIGHT")
+fi
 [[ -z "${RESULT_DIR:-}" ]] || extra_args+=(--result-dir "$RESULT_DIR")
 [[ -z "${DATA_CACHE:-}" ]] || extra_args+=(--data-cache "$DATA_CACHE")
 [[ -z "${INIT_CAP:-}" ]] || extra_args+=(--init-cap "$INIT_CAP")

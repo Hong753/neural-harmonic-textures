@@ -108,6 +108,48 @@ def pixel_overlay(root, name, base):
     return Image.fromarray(pixels)
 
 
+def moge_previews(source, expected_size):
+    """Color the original monocular predictions, before training-frame calibration."""
+    with np.load(source, allow_pickle=False) as maps:
+        depth = maps["depth"]
+        normal = maps["normal"].astype(np.float32)
+        valid = maps["valid"]
+    if (depth.ndim != 2 or depth.shape[::-1] != expected_size or
+            normal.shape != (*depth.shape, 3) or valid.shape != depth.shape or valid.dtype != np.bool_):
+        raise ValueError(f"MoGe-3 map shape or validity disagrees with the export in {source}")
+    depth_valid = valid & np.isfinite(depth) & (depth > 0)
+    gray = np.zeros(depth.shape, np.uint8)
+    span = None
+    if depth_valid.any():
+        values = depth[depth_valid].astype(np.float64)
+        lo, hi = np.percentile(values, [2, 98])
+        span = [float(lo), float(hi)]
+        if hi > lo:
+            gray[depth_valid] = np.rint(32 + 223 * np.clip((values - lo) / (hi - lo), 0, 1)).astype(np.uint8)
+        else:
+            gray[depth_valid] = 144
+    magnitude = np.linalg.norm(normal, axis=-1)
+    normal_valid = valid & np.isfinite(magnitude) & (magnitude > 1e-5)
+    rgb = np.zeros(normal.shape, np.uint8)
+    unit = normal[normal_valid] / magnitude[normal_valid, None]
+    rgb[normal_valid] = np.rint(127.5 * (np.clip(unit, -1, 1) + 1)).astype(np.uint8)
+    return Image.fromarray(gray), Image.fromarray(rgb), span
+
+
+def cached_moge(cache, prior, explicit):
+    if explicit:
+        return Path(explicit).resolve()
+    local = cache / "moge3"
+    summary = inside(prior, "planar_summary.json")
+    if not (local / "manifest.json").is_file() and summary.is_file():
+        paths = {Path(row["directory"]).resolve() for row in
+                 json.loads(summary.read_text()).get("evidence_provenance", [])
+                 if row.get("backend") == "moge3" and row.get("directory")}
+        if len(paths) == 1 and (next(iter(paths)) / "manifest.json").is_file():
+            return paths.pop()
+    return local
+
+
 def validate_prior(prior, sam, model):
     summary = json.loads(inside(prior, "planar_summary.json").read_text())
     points_path = Path(summary["source_points"])
@@ -136,7 +178,7 @@ def validate_prior(prior, sam, model):
     return "Independent LiDAR plane fit"
 
 
-def build_review(cache, output=None, pixelwise=None):
+def build_review(cache, output=None, pixelwise=None, moge=None):
     """Generate a relocatable directory; a failed rebuild preserves the previous gallery."""
     cache = Path(cache).resolve()
     destination = Path(output) if output else cache / "review"
@@ -151,7 +193,8 @@ def build_review(cache, output=None, pixelwise=None):
         raise ValueError("Expected 1 to 255 distinct SAM prompt names")
     scene = Path(sam_spec["source_scene"]).resolve()
     px = Path(pixelwise).resolve() if pixelwise else cache / "pixelwise"
-    protected = [scene, sam.resolve(), prior.resolve(), px.resolve(), (cache / "moge3").resolve()]
+    mg = cached_moge(cache, prior, moge)
+    protected = [scene, sam.resolve(), prior.resolve(), px.resolve(), mg.resolve(), (cache / "moge3").resolve()]
     if (destination == cache or destination in cache.parents or
             any(destination.is_relative_to(p) or p.is_relative_to(destination) for p in protected)):
         raise ValueError("Choose a gallery output separate from input scenes and evidence caches")
@@ -163,13 +206,22 @@ def build_review(cache, output=None, pixelwise=None):
     training = {name: (cid, w2c) for idx, (name, cid, w2c) in enumerate(_registered_images(model / "images.bin"))
                 if idx % 8}
     validate_frames(sam_spec, scene, training, cameras)
+    common_fields = ("source_scene", "images", "inputs_sha256")
     pixel_names = set()
     if pixelwise or (px / "manifest.json").exists():
         px_spec = manifest(px, "pixelwise-planarity")
-        common_fields = ("source_scene", "images", "inputs_sha256")
         if any(px_spec[k] != sam_spec[k] for k in common_fields):
             validate_frames(px_spec, scene, training, cameras)
         pixel_names = set(px_spec["images"])
+    moge_names = set()
+    if moge or (mg / "manifest.json").is_file():
+        moge_spec = manifest(mg, "moge3")
+        if (moge_spec.get("camera_convention") != "opencv" or
+                moge_spec.get("depth_convention", "camera_z_metres") != "camera_z_metres"):
+            raise ValueError(f"Expected MoGe-3 OpenCV camera-z metric predictions in {mg}")
+        if any(moge_spec[k] != sam_spec[k] for k in common_fields):
+            validate_frames(moge_spec, scene, training, cameras)
+        moge_names = set(moge_spec["images"])
     preview = inside(prior, "plane_preview.ply")
     xyz_rgb = None
     projection_label = None
@@ -204,6 +256,14 @@ def build_review(cache, output=None, pixelwise=None):
             if name in pixel_names:
                 frame["pixelwise"] = prefix + "-pixelwise.jpg"
                 pixel_overlay(px, name, base).save(stage / frame["pixelwise"], quality=89)
+            if name in moge_names:
+                factor = min(1, moge_spec["max_side"] / max(native_size))
+                moge_size = tuple(max(1, round(d * factor)) for d in native_size)
+                depth, normal, span = moge_previews(inside(mg, name + ".npz"), moge_size)
+                frame.update(mogeDepth=prefix + "-depth.png", mogeNormal=prefix + "-normal.png",
+                             mogeDepthRange=span)
+                depth.save(stage / frame["mogeDepth"])
+                normal.save(stage / frame["mogeNormal"])
             if xyz_rgb is not None:
                 frame["projection"] = prefix + "-projection.jpg"
                 colored = project_samples(np.asarray(base), *xyz_rgb, w2c, K, native_size)
@@ -241,9 +301,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cache", type=Path, required=True, help="Folder with the SAM 3 cache and optional fitted prior")
     ap.add_argument("--pixelwise", type=Path, help="Optional external PixelwisePlanarity cache")
+    ap.add_argument("--moge", type=Path, help="Optional external MoGe-3 cache (default: local or recorded cache)")
     ap.add_argument("--output", type=Path, help="Dedicated publication directory (default: CACHE/review)")
     args = ap.parse_args()
-    build_review(args.cache, args.output, args.pixelwise)
+    build_review(args.cache, args.output, args.pixelwise, args.moge)
 
 
 if __name__ == "__main__":

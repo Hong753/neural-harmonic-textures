@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import json
+import math
 import os
 import subprocess
 import sys
@@ -155,6 +156,13 @@ def main():
                     help="Discover new LiDAR planes using masks from multiple training cameras")
     ap.add_argument("--plane-prior-dir", type=Path,
                     help="Reuse a prior exported by nht_planar_precompute.py")
+    ap.add_argument("--moge-supervision", action="store_true",
+                    help="Apply direct LiDAR-calibrated MoGe-3 depth and surface-normal losses")
+    ap.add_argument("--moge-cache", type=Path, help="Override the moge3 cache recorded in the fitted prior")
+    ap.add_argument("--moge-every", type=int, default=8)
+    ap.add_argument("--moge-max-side", type=int, default=384)
+    ap.add_argument("--moge-depth-weight", type=float, default=.02)
+    ap.add_argument("--moge-normal-weight", type=float, default=.01)
     ap.add_argument("--scene-profile", choices=("nht", "large50", "large100"),
                     help="Position/scale learning rates; default large50 for warmup, nht otherwise")
     ap.add_argument("--result-dir", type=Path)
@@ -170,6 +178,15 @@ def main():
         ap.error("--lidar-planes needs the native, uncapped, full-resolution continuous LiDAR run")
     if (args.plane_evidence or args.plane_prior_dir or args.discover_planes) and not args.lidar_planes:
         ap.error("Image evidence, discovery and precomputed priors require --lidar-planes")
+    if args.moge_supervision and not args.lidar_planes:
+        ap.error("--moge-supervision requires the continuous planar LiDAR recipe")
+    if args.moge_cache and not args.moge_supervision:
+        ap.error("--moge-cache is for direct training with --moge-supervision")
+    if args.moge_supervision:
+        weights = [args.moge_depth_weight, args.moge_normal_weight]
+        if (args.moge_every < 1 or args.moge_max_side < 3 or not any(weights)
+                or not all(math.isfinite(w) and w >= 0 for w in weights)):
+            ap.error("Invalid MoGe-3 weights, supervision interval or target size")
     if args.plane_prior_dir and (args.plane_evidence or args.discover_planes):
         ap.error("Choose a precomputed prior or build one from evidence in this run")
     if args.discover_planes and not args.plane_evidence:
@@ -228,7 +245,7 @@ def main():
     if args.feature_adam == "host":
         subset_suffix += "_hostadam"
     if args.lidar_planes:
-        subset_suffix += "_planar"
+        subset_suffix += "_planar_moge" if args.moge_supervision else "_planar"
     result = (args.result_dir or DEFAULT_OUTPUT_ROOT /
               f"nht_fused48_{cap_max if cap_max is not None else 'uncapped'}_factor{args.data_factor}_probe_"
               f"{args.variant}_{args.stop_step}{subset_suffix}").expanduser().resolve()
@@ -480,6 +497,19 @@ def main():
         print(f"LiDAR planes: {plane_summary['plane_count']:,} patches, "
               f"{plane_summary['effective_points']:,}/{len(points):,} supported rows, "
               f"{initialized:,} shape initializations. Preview: {result / 'plane_preview.ply'}", flush=True)
+    if args.moge_supervision:
+        from nht_moge_targets import MoGeTargets
+        from nht_moge_training import MoGeSupervision, resolve_moge_cache
+
+        moge_cache = resolve_moge_cache(args.moge_cache, prior.get("evidence_provenance", []))
+        targets = MoGeTargets(runner.parser, selected_images, moge_cache, max_side=args.moge_max_side)
+        moge = MoGeSupervision(targets, directory=result, near_plane=cfg.near_plane, far_plane=cfg.far_plane,
+                               geometry_stop=cfg.max_steps - cfg.color_refine_steps, every=args.moge_every,
+                               depth_weight=args.moge_depth_weight, normal_weight=args.moge_normal_weight)
+        runner.moge_prior_loss = lambda step: moge.loss(step, runner.splats)
+        (result / "moge_geometry.json").write_text(json.dumps(targets.metadata(), indent=2) + "\n")
+        print(f"Direct MoGe-3 depth/normal supervision: {len(targets.views)} calibrated training views, "
+              f"every {args.moge_every} updates, max side {args.moge_max_side}px. Cache: {moge_cache}", flush=True)
     original_valset = runner.valset
     indices = np.linspace(0, len(original_valset) - 1,
                           min(args.eval_views, len(original_valset)), dtype=int).tolist()
@@ -528,6 +558,8 @@ def main():
                 for i in seen_indices
             ],
         )
+    if args.moge_supervision:
+        metadata["moge_supervision"] = moge.metadata()
     meta_path = result / "probe.json"
     meta_path.write_text(json.dumps(metadata, indent=2) + "\n")
     print("Initial health:", json.dumps(metadata["initial_health"]), flush=True)
@@ -540,6 +572,8 @@ def main():
             raise RuntimeError("Probe stop was not reached; inspect evaluation settings")
     finally:
         runner.writer.close()
+    if args.moge_supervision:
+        metadata["moge_supervision"] = moge.metadata()
     metadata["final_health"] = health_report(runner.splats, cfg.strategy.min_opacity)
     if split_growth:
         metadata["lidar_split_growth"] = runner.lidar_growth.metadata()
