@@ -73,7 +73,8 @@ address and port 8096 in your browser.
 ```bash
 source /opt/anaconda3/etc/profile.d/conda.sh &&
 conda activate nht-a100 &&
-python -m http.server 8096 --bind 0.0.0.0 \
+cd ~/neural-harmonic-textures &&
+python scripts/serve_plane_review.py --port 8096 \
   --directory /data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/priors/planargs_96/review
 ```
 
@@ -228,14 +229,16 @@ bash scripts/run_orange4f_stage.sh train 0
 #### View the priors
 
 After the masks gallery becomes available, run this in a separate A100
-terminal. Open `http://<A100-server-IP>:8097/` for the camera views.
+terminal. Open the camera URL printed by the server. It uses the server
+address from the SSH session. Use `--public-host` if your browser
+reaches the A100 through a different address.
 Refresh after the geometry stage, then choose **Explore 3D planes**.
 
 ```bash
 source /opt/anaconda3/etc/profile.d/conda.sh &&
 conda activate nht-a100 &&
-python -m http.server 8097 --bind 0.0.0.0 \
-  --directory /data/3dgs_outputs/orange4f/3dgs_finetuning/a100_nht_native120k/priors/planargs_all/review
+cd ~/neural-harmonic-textures &&
+python scripts/serve_plane_review.py
 ```
 
 ### Train a LiDAR-only comparison on Orange Office
