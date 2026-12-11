@@ -19,6 +19,7 @@
 # Usage:
 #   ./scripts/view.sh --ckpt results/benchmark_nht/garden/ckpts/ckpt_29999_rank0.pt
 #   ./scripts/view.sh --ckpt results/benchmark_nht/garden/ckpts/ckpt_29999_rank0.pt --port 8082
+#   ./scripts/view.sh --latest-run /path/to/continuous --gpu 7 --port 8086
 #
 # The viewer renders with the fully-fused rasterize+MLP kernel by default, which
 # supports RGB and alpha through a pinhole camera only. Pass --no_fused for
@@ -31,6 +32,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 VIEWER="$REPO_ROOT/gsplat/examples/simple_viewer_nht.py"
 
 CKPT=""
+LATEST_RUN=""
 OUTPUT_DIR=""
 PORT=8080
 GPU=0
@@ -40,6 +42,7 @@ PUBLIC_HOST=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --ckpt)       CKPT="$2";       shift 2 ;;
+        --latest-run) LATEST_RUN="$2"; shift 2 ;;
         --output_dir) OUTPUT_DIR="$2";  shift 2 ;;
         --port)       PORT="$2";        shift 2 ;;
         --gpu)        GPU="$2";         shift 2 ;;
@@ -49,8 +52,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ -z "$CKPT" ]]; then
-    echo "Error: --ckpt is required." >&2
+if [[ -n "$LATEST_RUN" && -n "$CKPT" ]]; then
+    echo "Choose either --ckpt or --latest-run." >&2
+    exit 1
+elif [[ -n "$LATEST_RUN" ]]; then
+    CKPT="$(python "$SCRIPT_DIR/nht_checkpoints.py" "$LATEST_RUN")"
+elif [[ -z "$CKPT" ]]; then
+    echo "Specify --ckpt FILE or --latest-run RUN_DIR." >&2
     exit 1
 fi
 

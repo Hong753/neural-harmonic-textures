@@ -134,6 +134,22 @@ server and select the run. For an interactive 3D view of a saved model, run
 Both listeners bind to `0.0.0.0`. When connecting through a different address,
 pass `--public-host SERVER_IP` to either command to set the printed link.
 
+To navigate the latest saved Orange Office model during training, open a
+second shell on the A100 host and choose a GPU with room for the viewer.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+bash scripts/view.sh \
+  --latest-run /data/3dgs_outputs/orange_office/3dgs_finetuning/a100_nht_native120k/continuous \
+  --gpu 7 --port 8086
+```
+
+The viewer selects the highest completed rank-0 save at startup, including
+the first save at 7k. To pick up a later save, restart this viewer command.
+
 ### Export the continuous camera paths
 
 Run this on the A100 host, choosing an available GPU. The command selects the

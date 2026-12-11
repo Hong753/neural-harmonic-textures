@@ -5,13 +5,11 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
-from zipfile import is_zipfile
 
 import numpy as np
 from PIL import Image
@@ -19,6 +17,7 @@ from tqdm import tqdm
 
 from diagnose_local_run import load_config
 from nht_camera_path import random_camera_path
+from nht_checkpoints import select_checkpoint
 from nht_coverage_path import coverage_camera_path
 from nht_explore_path import explore_camera_path
 from nht_recorded_video import reuse_recorded_video
@@ -33,24 +32,6 @@ def video_names(mode, include_recorded=False):
     if include_recorded or mode in ("recorded", "both"):
         names.append("recorded_gt_nht.mp4")
     return tuple(names)
-
-
-def select_checkpoint(run, update):
-    if update is not None:
-        path = run / "ckpts" / f"ckpt_{update - 1}_rank0.pt"
-        if not path.is_file() or not is_zipfile(path):
-            raise ValueError(f"No complete checkpoint for update {update}: {path}")
-        return update, path
-    choices = []
-    for path in (run / "ckpts").glob("ckpt_*_rank0.pt"):
-        match = re.fullmatch(r"ckpt_([0-9]+)_rank0\.pt", path.name)
-        if match:
-            choices.append((int(match[1]) + 1, path))
-    for step, path in sorted(choices, reverse=True):
-        if is_zipfile(path):
-            return step, path
-        print(f"Skipping incomplete checkpoint: {path}", flush=True)
-    raise ValueError(f"No complete rank-0 NHT checkpoint in {run / 'ckpts'}")
 
 
 def latest_continuous_checkpoint(root, update):
