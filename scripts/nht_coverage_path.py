@@ -25,14 +25,34 @@ def _frame_counts(lengths, frames):
     return counts
 
 
-def coverage_camera_path(camtoworlds, camera_ids, *, seed=42, num_frames=1800):
+def coverage_camera_path(camtoworlds, camera_ids, *, seed=42, num_frames=1800, passes=1):
     """Return perturbed OpenCV C2W poses and recorded indices for their intrinsics.
 
     Use the entire filename-ordered track for each camera ID. Large steps or
     turns start new shots. Within a shot, the clock combines travel distance
     and rotation, so stationary duplicates consume no extra time. The seed
     controls smooth local right/down shifts and yaw along the captured route.
+    Multiple passes alternate direction and share the recorded turnaround pose.
     """
+    if passes < 1 or (passes > 1 and num_frames < 2 * passes):
+        raise ValueError("Use a positive number of passes and at least two frames per pass for a multi-pass path")
+    per_pass, extra = divmod(num_frames, passes)
+    poses, references = [], []
+    for i in range(passes):
+        if passes > 1:
+            print(f"Coverage pass {i + 1}/{passes} (seed {seed + i})", flush=True)
+        path, refs = _coverage_pass(camtoworlds, camera_ids, seed + i, per_pass + int(i < extra),
+                                    join_ends=passes > 1)
+        if i % 2:
+            path, refs = path[::-1], refs[::-1]
+        poses.append(path)
+        references.append(refs)
+    if passes == 1:
+        return poses[0], references[0]
+    return np.concatenate(poses), np.concatenate(references)
+
+
+def _coverage_pass(camtoworlds, camera_ids, seed, num_frames, *, join_ends):
     poses = np.asarray(camtoworlds, dtype=np.float64)
     ids = np.asarray(camera_ids)
     if ids.ndim != 1 or not ids.size or poses.shape != (len(ids), 4, 4):
@@ -83,6 +103,23 @@ def coverage_camera_path(camtoworlds, camera_ids, *, seed=42, num_frames=1800):
         if count == 0:
             continue
         sample = np.linspace(0., arc[-1], count) if count > 1 else np.array([arc[-1] / 2])
+        # Slow the base path into/out of a turnaround and fade the seeded offsets
+        # there. Adjacent passes can then change seed without a camera jump.
+        envelope = np.ones(count)
+        if join_ends and count > 1:
+            ease = min(15, max(1, (count - 1) // 2))
+            ramp = np.linspace(0., 1., ease + 1)
+            smooth = ramp * ramp * (2 - ramp)  # starts at rest, ends at normal speed
+            distance = sample[ease]
+            if offset == 0:
+                sample[:ease + 1] = distance * smooth
+                envelope[:ease + 1] *= ramp * ramp * (3 - 2 * ramp)
+            if offset + count == num_frames:
+                sample[-ease - 1:] = arc[-1] - distance * smooth[::-1]
+                envelope[-ease - 1:] *= (ramp * ramp * (3 - 2 * ramp))[::-1]
+        elif join_ends and (offset == 0 or offset + count == num_frames):
+            envelope[:] = 0
+            sample[0] = 0. if offset == 0 else arc[-1]
         if len(idx) > 1:
             clock = np.interp(sample, arc, np.arange(len(idx)))
             left = np.minimum(clock.astype(int), len(idx) - 2)
@@ -97,8 +134,9 @@ def coverage_camera_path(camtoworlds, camera_ids, *, seed=42, num_frames=1800):
         # One gentle excursion per ~90 units of travel (one unit = one typical
         # translation step or a ten-degree turn). Stay in the camera's local XY plane.
         phase = phase0 + 2 * np.pi * sample / 90.
-        lateral = radius * np.stack((np.cos(phase), 0.5 * np.sin(phase), np.zeros(count)), axis=1)
-        yaw = Rotation.from_euler("y", (3 * np.sin(phase))[:, None], degrees=True)
+        lateral = (radius * envelope[:, None]
+                   * np.stack((np.cos(phase), 0.5 * np.sin(phase), np.zeros(count)), axis=1))
+        yaw = Rotation.from_euler("y", (3 * np.sin(phase) * envelope)[:, None], degrees=True)
         window = slice(offset, offset + count)
         out[window, :3, 3] = position + rotation.apply(lateral)
         out[window, :3, :3] = (rotation * yaw).as_matrix()

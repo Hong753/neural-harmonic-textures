@@ -187,3 +187,19 @@ CUDA_VISIBLE_DEVICES=4 python scripts/render_a100_trajectories.py \
 Set `SCENE=orange4f` for the other capture. Both runs save the first
 post-warmup checkpoint at 30k. The exporter writes `coverage_rgb.mp4` and
 `coverage_alpha.mp4` for the same poses and prints their browser links.
+
+For a ten-minute Orange4F tour, use five passes of 3,600 frames each. The
+passes alternate forward and backward along the capture. Each gets a new seed
+for the local offsets and yaw, with the camera easing into each turnaround.
+`--random-frames` specifies the total for all passes.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+CUDA_VISIBLE_DEVICES=4 python scripts/render_a100_trajectories.py \
+  --continuous-root /data/3dgs_outputs/orange4f/3dgs_finetuning/a100_nht_native120k \
+  --path coverage --coverage-passes 5 --random-frames 18000 --fps 30 \
+  --seed 42 --serve-port 8094
+```

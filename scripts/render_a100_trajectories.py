@@ -107,7 +107,7 @@ def video_writer(path, size, fps, *, grayscale=False):
         encoded.replace(path)
 
 
-def export_videos(renderer, cameras, out, mode, seed, frames, fps):
+def export_videos(renderer, cameras, out, mode, seed, frames, fps, coverage_passes=1):
     width, height = map(int, cameras.sizes[0])
     if not np.all(cameras.sizes == (width, height)):
         raise ValueError("This full-resolution video export requires equal image sizes across cameras")
@@ -118,9 +118,12 @@ def export_videos(renderer, cameras, out, mode, seed, frames, fps):
     outputs = [out / name for name in video_names(mode)]
     if mode != "recorded" and not all(path.is_file() for path in outputs[:2]):
         rgb_path, alpha_path = outputs[:2]
-        make_path = coverage_camera_path if mode == "coverage" else random_camera_path
-        poses, indices = make_path(cameras.camtoworlds, cameras.camera_ids,
-                                   seed=seed, num_frames=frames)
+        if mode == "coverage":
+            poses, indices = coverage_camera_path(cameras.camtoworlds, cameras.camera_ids,
+                                                  seed=seed, num_frames=frames, passes=coverage_passes)
+        else:
+            poses, indices = random_camera_path(cameras.camtoworlds, cameras.camera_ids,
+                                                seed=seed, num_frames=frames)
         with video_writer(rgb_path, (width, height), fps) as rgb_video, \
              video_writer(alpha_path, (width, height), fps, grayscale=True) as alpha_video:
             for pose, index in tqdm(zip(poses, indices), total=len(poses), desc="Novel views"):
@@ -150,13 +153,20 @@ def main():
     ap.add_argument("--path", choices=["both", "recorded", "random", "coverage"], default="both",
                     help="both = recorded and short random paths; coverage = novel views across the capture")
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--random-frames", type=int, help="Novel frames (default: 1800 for coverage, 240 otherwise)")
+    ap.add_argument("--random-frames", type=int, help="Total novel frames across all passes "
+                    "(default: 1800 per coverage pass, 240 for the short path)")
+    ap.add_argument("--coverage-passes", type=int, default=1,
+                    help="Number of traversals on the coverage path. Each pass uses a fresh seed.")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--serve-port", type=int, help="After export, serve the videos on 0.0.0.0")
     ap.add_argument("--public-host", help="Server address to print for the video links")
     args = ap.parse_args()
     if args.random_frames is None:
-        args.random_frames = 1800 if args.path == "coverage" else 240
+        args.random_frames = 1800 * args.coverage_passes if args.path == "coverage" else 240
+    if args.coverage_passes < 1 or (args.path != "coverage" and args.coverage_passes != 1):
+        ap.error("--coverage-passes must be positive and applies only to --path coverage")
+    if args.coverage_passes > 1 and args.random_frames < 2 * args.coverage_passes:
+        ap.error("A multi-pass coverage path requires at least two frames per pass")
     if args.random_frames < 1 or args.fps < 1 or args.seed < 0:
         ap.error("Frame count and fps must be positive and seed must be nonnegative")
     if args.serve_port is not None and not 1 <= args.serve_port <= 65535:
@@ -169,7 +179,10 @@ def main():
     except ValueError as exc:
         ap.error(str(exc))
     run = ckpt.parent.parent
-    out = run / "trajectory_videos" / f"update{update}_seed{args.seed}_frames{args.random_frames}_fps{args.fps}"
+    name = f"update{update}_seed{args.seed}_frames{args.random_frames}_fps{args.fps}"
+    if args.coverage_passes > 1:
+        name += f"_passes{args.coverage_passes}"
+    out = run / "trajectory_videos" / name
     out.mkdir(parents=True, exist_ok=True)
     print(f"Checkpoint: {ckpt}\nVideos: {out}", flush=True)
     required = video_names(args.path)
@@ -178,7 +191,8 @@ def main():
         cameras = load_recorded_cameras(run)
         renderer = CheckpointRenderer(ckpt, load_config(run / "cfg.yml"))
         print(f"{len(cameras.paths):,} registered cameras, {renderer.num_gaussians:,} Gaussians", flush=True)
-        export_videos(renderer, cameras, out, args.path, args.seed, args.random_frames, args.fps)
+        export_videos(renderer, cameras, out, args.path, args.seed, args.random_frames, args.fps,
+                      args.coverage_passes)
     for name in required:
         print(out / name, flush=True)
     if args.serve_port is not None:
