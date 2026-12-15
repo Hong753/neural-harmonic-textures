@@ -18,6 +18,7 @@ import torch
 from tqdm import tqdm
 
 from extract_nht_surface_mesh import finish_mesh, integrate, lidar_test_rays, new_volume
+from nht_view_groups import VERSIONS, add_group_options, configure_groups, group_tag
 from nht_moge_fusion import View, project_scan, refine, scale_estimate
 from nht_moge_hybrid import ANCHOR_EDGE_WEIGHT, DATA_WEIGHT, ITERATIONS, hybrid_depth
 from nht_moge_targets import _read_prediction
@@ -42,6 +43,9 @@ def input_paths(args, parent, *, allow_partial=False):
     spec = json.loads(config.read_text()) if config.is_file() else {}
     if spec and spec.get("backend") != backend:
         raise ValueError(f"Expected a {backend} export in {cache}")
+    if backend == "worldmirror" and spec and getattr(args, "explicit_groups", False):
+        if spec.get("grouping") != VERSIONS[args.grouping] or spec.get("group_size") != args.group_size:
+            raise ValueError(f"View grouping mismatch in {cache}. Select a different export directory.")
     source = args.source
     if source is None and spec.get("source_scene") and Path(spec["source_scene"]).is_dir():
         source = Path(spec["source_scene"])
@@ -74,9 +78,13 @@ def input_paths(args, parent, *, allow_partial=False):
                    "python", "-u", str(Path(__file__).with_name("prepare_worldmirror.py").resolve()),
                    args.scene, "--source", str(source), "--output", str(cache), "--gpu", str(args.gpu)]
             if spec:
-                cmd.extend(["--max-side", str(spec["max_side"]), "--group-size", str(spec["group_size"])])
+                modes = {version: mode for mode, version in VERSIONS.items()}
+                cmd.extend(["--max-side", str(spec["max_side"]), "--group-size", str(spec["group_size"]),
+                            "--grouping", modes[spec["grouping"]]])
                 if spec.get("checkpoint"):
                     cmd.extend(["--checkpoint", spec["checkpoint"]])
+            elif getattr(args, "explicit_groups", False):
+                cmd.extend(["--grouping", args.grouping, "--group-size", str(args.group_size)])
             subprocess.run(cmd, check=True)
             return source, cache, json.loads(manifest.read_text())
         print("Preparing MoGe-3 predictions in nht-moge3…", flush=True)
@@ -292,6 +300,8 @@ def extract(args):
     suffix = "_adaptive" if adaptive else ("_hybrid" if hybrid else ("_lidar" if scale_mode == "lidar" else ""))
     backend = getattr(args, "model", "moge3")
     method = backend + "_direct"
+    if backend == "worldmirror" and getattr(args, "explicit_groups", False) and group_tag(args) != "all":
+        suffix += "_" + group_tag(args)
     output = (args.output or parent / "nht/meshes" / (method + suffix)).expanduser().absolute()
     if output.exists():
         raise FileExistsError(f"Preserving existing result {output}. Choose another --output for a new version.")
@@ -353,6 +363,7 @@ def extract(args):
             report["prediction_scale"] = "one robust LiDAR scale per joint group before fusion"
             report["model_revision"] = spec.get("revision")
             report["group_size"] = spec["group_size"]
+            report["grouping"] = spec["grouping"]
         (stage / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
         stage.rename(output)
     print(f"Mesh: {output / 'mesh.ply'} | {stats['triangles']:,} triangles | "
@@ -374,6 +385,7 @@ def main():
     parser.add_argument("--root", type=Path, default=Path("/data/3dgs_outputs"))
     parser.add_argument("--source", type=Path, help="Raw registered capture if it has moved")
     parser.add_argument("--model", choices=("moge3", "worldmirror"), default="moge3")
+    add_group_options(parser)
     parser.add_argument("--cache", type=Path, help="Geometry prediction folder with manifest.json")
     parser.add_argument("--prepare-missing", action="store_true",
                         help="Export all missing training maps in the selected model's environment")
@@ -395,6 +407,7 @@ def main():
     parser.add_argument("--normal-degrees", type=float, default=30.)
     parser.add_argument("--depth-tolerance", type=float, default=.05)
     args = parser.parse_args()
+    configure_groups(args, parser)
     if args.fusion != "moge" and args.scale_mode == "metric":
         parser.error("LiDAR fusion includes scale calibration. Omit --scale-mode metric.")
     args.scale_mode = args.scale_mode or ("metric" if args.fusion == "moge" else "lidar")

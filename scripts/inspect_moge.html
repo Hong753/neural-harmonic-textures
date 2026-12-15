@@ -32,6 +32,14 @@ i{display:inline-block;width:72px;height:6px;border-radius:3px}
 .delta{background:linear-gradient(90deg,#2894ff,#edf3ed,#f15830)}
 .tools{margin-left:auto}#probe{position:sticky;bottom:0;z-index:2;margin:8px 0 0;padding:6px 0;background:var(--base);color:var(--a);font-family:monospace;font-size:13px}
 details{margin-top:8px;max-width:1250px}summary{color:var(--ink)}
+#group{max-width:none;margin:0 0 12px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+#group strong{color:var(--a)}#extent{margin:0 12px}#checks{color:#a9caff}
+#group p{margin:8px 0}#members{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(150px,100%),1fr));gap:6px;max-height:210px;overflow:auto}
+#members button{display:grid;text-align:left;padding:6px 8px;gap:2px}
+#members b{font:13px monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#members small{font-size:11px}#members .on{background:#173730;opacity:1}
+#members button:disabled:not(.on){cursor:default;opacity:.65}
+#groupChecks{color:#a9caff;margin-bottom:0;overflow-wrap:anywhere}
 @media(max-width:980px){#views{grid-template-columns:repeat(2,minmax(0,1fr))}#numbers{grid-template-columns:repeat(3,1fr)}.tools{margin-left:0}}
 @media(max-width:610px){#views{display:block}figure{margin-bottom:10px}#numbers div{padding:5px}#numbers b{font-size:16px}#track{flex-basis:95%}canvas{max-height:none}}
 [hidden]{display:none!important}
@@ -54,6 +62,13 @@ details{margin-top:8px;max-width:1250px}summary{color:var(--ink)}
 <input id="name" list="files" aria-label="Find camera by filename" placeholder="Find filename"><datalist id="files"></datalist>
 <button id="random">Random</button>
 </nav>
+<details id="group" hidden>
+<summary><strong id="inputs"></strong> <span id="extent"></span> <span id="checks"></span></summary>
+<p>Images in this forward pass, in input order. Δ counts positions in the full registered sequence, including held-out positions. Distances between camera centers are relative to the selected view.</p>
+<div id="members"></div>
+<p>Choose an image to open its own saved prediction, which may use a different group. Pending views become available as the export runs.</p>
+<p id="groupChecks"></p>
+</details>
 <div id="numbers"></div>
 <div id="views"></div>
 <div id="probe">Hover over any map to sample all maps.</div>
@@ -106,6 +121,28 @@ function palette(colors){
 const depth=palette([[49,37,96],[37,99,188],[17,159,155],[150,214,114],[255,244,152]]);
 const residual=palette([[40,148,255],[237,243,237],[241,88,48]]);
 function factor(){return scaled?f.stats.scale:1}
+function showGroup(){
+ const g=f?.joint;
+ $('group').hidden=!g;
+ if(!g)return;
+ const count=f.peers.length;
+ set('inputs',g.names.length+' joint inputs');
+ set('extent','Max baseline '+Math.max(...g.baselines_m).toFixed(3)+' m · Index span '+(Math.max(...g.capture_offsets)-Math.min(...g.capture_offsets)));
+ set('checks',count+' diagnostic neighbor'+(count===1?'':'s'));
+ set('groupChecks','Depth and normal checks use separately selected neighbors · '+(f.peers.join(', ')||'None available'));
+ const list=document.createDocumentFragment();
+ g.names.forEach((name,i)=>{
+  const b=document.createElement('button'),label=document.createElement('b'),meta=document.createElement('small');
+  const index=g.indices[i],current=index===f.index,pending=!cat.available.includes(index),offset=g.capture_offsets[i];
+  label.textContent=name;
+  meta.textContent=current?'Selected view':'Δ '+(offset>0?'+':'')+offset+' · '+g.baselines_m[i].toFixed(3)+' m'+(pending?' · pending':'');
+  b.title=name+' · '+meta.textContent;
+  b.disabled=pending||current;b.classList.toggle('on',current);
+  b.onclick=()=>{const pos=cat.available.indexOf(index);if(pos>=0)go(pos)};
+  b.append(label,meta);list.append(b)
+ });
+ $('members').replaceChildren(list)
+}
 function paint(){
  if(!f)return;
  const s=f.stats,stats=scaled?s.adjusted:s.raw,r=factor(),far=Number($('far').value),lim=Number($('limit').value);
@@ -116,13 +153,13 @@ function paint(){
  $('raw').classList.toggle('on',!scaled);$('adjusted').classList.toggle('on',scaled);
  $('adjusted').disabled=!s.scale;$('adjusted').textContent=s.scale?(world?'Per-view ×':'LiDAR ×')+s.scale.toFixed(3):'Scale unavailable';
  $('numbers').replaceChildren();
- for(const [title,val] of [['Valid prediction',percent(s.valid/(f.w*f.h))],['LiDAR overlap',percent(s.overlap/(f.w*f.h))],['Median |ΔZ|',cm(stats?.median)],['P90 |ΔZ|',cm(stats?.p90)],['Within 5 cm',percent(stats?.within5)],[world?'Group support':'Raw support',percent(s.valid&&s.confirmed!=null?s.confirmed/s.valid:null)]]){
+ for(const [title,val] of [['Valid prediction',percent(s.valid/(f.w*f.h))],['LiDAR overlap',percent(s.overlap/(f.w*f.h))],['Median |ΔZ|',cm(stats?.median)],['P90 |ΔZ|',cm(stats?.p90)],['Within 5 cm',percent(stats?.within5)],['Neighbor support',percent(s.valid&&s.confirmed!=null?s.confirmed/s.valid:null)]]){
   const d=document.createElement('div');d.innerHTML='<small>'+title+'</small><b>'+val+'</b>';$('numbers').append(d)
  }
  $('joint').hidden=!f.joint;
  if(f.joint){
   const g=f.joint;
-  set('joint','Joint inference · '+g.names.join(', ')+'. Group multiplier ×'+g.scale.toPrecision(5)+' estimated from '+(g.strict||g.fallback)+(g.strict?' strict':' fallback')+' camera fits.');
+  set('joint','Group multiplier ×'+g.scale.toPrecision(5)+' estimated from '+(g.strict||g.fallback)+(g.strict?' strict':' fallback')+' camera fits.');
  }
  set('peers','Diagnostic neighbors · '+(f.peers.join(', ')||'None'));
  panes.forEach(({canvas,buffer,title,legend},j)=>{
@@ -200,7 +237,7 @@ async function go(i){
   const {depth,scan,normal,rgb,...meta}=data;
   f={...meta,image,z:new Float32Array(bytes(depth).buffer),lidar:scan?new Float32Array(bytes(scan).buffer):null,n:bytes(normal)};
   scaled=scaled&&!!f.stats.scale;point=null;$('name').value=f.name;
-  status(f.name);paint()
+  status(f.name);showGroup();paint()
  }catch(e){status(e.message,true)}
  finally{busy=false;if(wanted!==idx)go(idx)}
 }
@@ -232,7 +269,8 @@ async function updateCatalog(){
   if(!changed)return;
   idx=Math.max(0,cat.available.indexOf(previous));
   $('scene').hidden=false;set('scene',cat.scene);$('app').hidden=false;$('tools').hidden=false;
-  set('model',cat.model+(world?' · joint groups of '+cat.group_size:' · single image'));
+  const strategy=({'frustum-overlap-v1':'Local overlap','global-interleave-v1':'PlanarGS interleaving','lidar-interleave-v1':'LiDAR co-visibility'})[cat.grouping]||'Joint inference';
+  set('model',world?strategy+' · up to '+cat.group_size+' views':cat.model+' · single image');
   if(world){
    set('raw','Group-aligned');
    set('inference','WorldMirror predicts multiple training images jointly. Its internal depth has arbitrary scale. The saved camera-Z maps already use a shared LiDAR scale per group.');
@@ -246,7 +284,8 @@ async function updateCatalog(){
   const options=document.createDocumentFragment();
   for(const name of cat.names){const op=document.createElement('option');op.value=name;options.append(op)}
   $('files').replaceChildren(options);
-  if(!f||f.index!==cat.available[idx]||f.peers.length<cat.neighbors)go(idx)
+  if(!f||f.index!==cat.available[idx]||f.peers.length<cat.neighbors)go(idx);
+  else showGroup()
  }catch(e){status(e.message,true)}
 }
 updateCatalog();

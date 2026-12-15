@@ -16,6 +16,7 @@ from tqdm import tqdm
 from extract_moge_mesh import read_cameras
 from nht_mesh_lidar import _read_xyz
 from nht_moge_fusion import project_scan, scale_estimate
+from nht_view_groups import VERSIONS, add_group_options, configure_groups, group_tag, plan
 from nht_worldmirror import MODEL_ID, MODEL_REVISION, SUBFOLDER, _model_dir
 from prepare_nht_plane_evidence import select_inputs, write_atomic
 
@@ -149,7 +150,10 @@ def predict_group(model, cameras, ids, targets, points, side):
 
 def export(args, factory=None):
     parent = args.root.expanduser().resolve() / args.scene
-    output = (args.output or parent / "nht/priors/worldmirror_all").expanduser().resolve()
+    policy = getattr(args, "grouping", "local")
+    plan_only = getattr(args, "plan_only", False)
+    directory = "worldmirror_" + group_tag(args) if hasattr(args, "grouping") else "worldmirror_all"
+    output = (args.output or parent / "nht/priors" / directory).expanduser().resolve()
     source = args.source or (Path("/data/colmap_scenes") / args.scene)
     if not args.source and args.scene == "orange4f" and not (source / "images").is_dir():
         source = Path("/data/gh_workspace/data/orange_4F_first_gs_input")
@@ -174,7 +178,7 @@ def export(args, factory=None):
                 poses_sha256=checksum(sparse / "images.bin"), scan_sha256=checksum(scan_file),
                 inputs_sha256=digest, max_side=args.max_side, group_size=args.group_size,
                 test_every=8, images=[row[0] for row in inputs], conditioning=["joint RGB", "poses", "intrinsics"],
-                scale="one LiDAR multiplier per joint group", grouping="frustum-overlap-v1")
+                scale="one LiDAR multiplier per joint group", grouping=VERSIONS[policy])
     cams, inverse, _ = read_cameras(source, output, spec, allow_missing=True, checked_inputs=(inputs, digest))
     output.mkdir(parents=True, exist_ok=True)
     manifest, config = output / "manifest.json", output / ".config.json"
@@ -190,19 +194,26 @@ def export(args, factory=None):
         remaining = {i for i, c in cams.items() if not c["path"].is_file()}
         print(f"{len(cams):,} training views | {len(remaining):,} remaining | joint groups up to {args.group_size}"
               f" | {output}", flush=True)
-        if remaining:
-            if factory is None:
-                from nht_worldmirror import WorldMirror
-                factory = WorldMirror
-            model = factory(args.device, spec["checkpoint"])
+        if remaining or plan_only:
             xyz = _read_xyz(scan_file, output)
             points = torch.empty((len(xyz), 3), dtype=torch.float32, device=args.device)
             for start in range(0, len(xyz), 500_000):
                 s = slice(start, start + 500_000)
                 points[s] = torch.as_tensor(xyz[s] - inverse[:3, 3], device=args.device, dtype=torch.float32)
             del xyz
+            if policy == "local":
+                batches = list(groups(cams, args.group_size))
+            else:
+                batches = plan(cams, points, output, spec, encoded, groups)
+            if plan_only:
+                print(f"Planned {len(batches):,} groups. Stopping before model loading.", flush=True)
+                return
+            if factory is None:
+                from nht_worldmirror import WorldMirror
+                factory = WorldMirror
+            model = factory(args.device, spec["checkpoint"])
             with tqdm(total=len(cams), initial=len(cams)-len(remaining), desc="WorldMirror 2.0", unit="view") as bar:
-                for ids, targets in groups(cams, args.group_size):
+                for ids, targets in batches:
                     todo = [i for i in targets if i in remaining]
                     if not todo:
                         continue
@@ -225,10 +236,12 @@ def main():
     ap.add_argument("--output", type=Path)
     ap.add_argument("--checkpoint", type=Path)
     ap.add_argument("--max-side", type=int, default=784)
-    ap.add_argument("--group-size", type=int, default=8)
+    add_group_options(ap)
+    ap.add_argument("--plan-only", action="store_true", help="Audit camera groups before loading network weights")
     args = ap.parse_args()
-    if not (2 <= args.group_size <= 32 and 112 <= args.max_side <= 1400 and args.gpu >= 0):
-        ap.error("Check group size (2–32), resolution (112–1400) and GPU")
+    configure_groups(args, ap)
+    if not (112 <= args.max_side <= 1400 and args.gpu >= 0):
+        ap.error("Check resolution (112–1400) and GPU")
     os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
     if not torch.cuda.is_available():
         ap.error("Activate nht-worldmirror and choose an available GPU")
@@ -236,6 +249,9 @@ def main():
     torch.set_num_threads(min(6, torch.get_num_threads()))
     try:
         export(args)
+    except torch.cuda.OutOfMemoryError:
+        sys.exit("WorldMirror ran out of GPU memory. Use --group-size with a smaller cap and a fresh output "
+                 "folder. Already saved views are preserved for this configuration.")
     except (OSError, ValueError, RuntimeError) as exc:
         sys.exit(f"Joint geometry export stopped: {exc}")
 

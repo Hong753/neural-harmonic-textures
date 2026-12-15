@@ -96,6 +96,9 @@ class InspectorTest(unittest.TestCase):
             self.assertEqual(data["name"], "4.png")
             self.assertEqual(data["peers"], expected[:-1])
             self.assertEqual(data["joint"]["names"], self.t.spec["images"][:4])
+            self.assertEqual(data["joint"]["indices"], [0, 1, 2, 3])
+            self.assertEqual(data["joint"]["capture_offsets"], [-3, -2, -1, 0])
+            np.testing.assert_allclose(data["joint"]["baselines_m"], [.141, .094, .047, 0.], atol=1.e-8)
             self.assertEqual(data["joint"]["scale"], 2.)
         with self.assertRaises(ValueError):
             self.preview.render({"index": 1})
@@ -106,6 +109,25 @@ class InspectorTest(unittest.TestCase):
         self.assertFalse(self.preview.catalog()["follow"])
         self.assertEqual(self.preview.catalog()["names"], self.t.spec["images"])
         self.assertEqual(self.preview.catalog()["backend"], "worldmirror")
+
+    def test_group_indices_preserve_network_order_and_exclude_invalid_ids(self):
+        cache = self.world_cache()
+        with np.load(self.t.cache / "3.png.npz") as frame:
+            arrays = dict(frame)
+        self.preview.load()
+        for ids in ([7, 1, 3], [0, 1, 3], [3, 3], [[1, 3]], [2, 1], [1., 3.]):
+            np.savez(cache / "3.png.npz", **arrays, joint_camera_indices=ids, group_scale=1.,
+                     scale_strict_views=2, scale_fallback_views=0)
+            self.preview.refresh()
+            if ids == [7, 1, 3]:
+                data = self.preview.frame(2)
+                self.assertEqual(data["joint"]["indices"], [6, 0, 2])
+                self.assertEqual(data["joint"]["capture_offsets"], [4, -2, 0])
+                self.assertEqual(data["joint"]["names"], ["7.png", "1.png", "3.png"])
+                self.assertEqual(data["peers"], [])
+            else:
+                with self.assertRaisesRegex(ValueError, "Invalid"):
+                    self.preview.frame(2)
 
     def test_worldmirror_checks_pose_and_rejects_replaced_config(self):
         cache = self.world_cache()

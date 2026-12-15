@@ -396,9 +396,8 @@ would require separate measurements.
 [WorldMirror 2.0](https://github.com/Tencent-Hunyuan/HY-World-2.0/blob/main/DOCUMENTATION.md)
 predicts camera Z, normals and confidence jointly from overlapping RGB
 views. The exporter passes known OpenCV camera-to-world poses and resized
-intrinsics. It estimates frustum overlap at 1, 2.5 and 5 m, favors additional
-sources with distinct baselines, and uses up to eight images in each
-forward pass. Each training camera is saved once and may contribute context
+intrinsics. The recommended experiment uses up to 32 images with
+shared LiDAR surfaces in each forward pass. Each training camera is saved once and may contribute context
 to other groups. The default 784 pixel long side gives 784 × 588 for 4:3
 captures. Inference covers all 3,096 Orange 4F and 2,782 Office training
 cameras for the current captures. Every eighth registered photo in sorted
@@ -434,6 +433,63 @@ python -m pip install 'pybind11==2.13.6' &&
 bash scripts/setup_nht_worldmirror.sh 0
 ```
 
+### Select views for high-FPS, multi-room captures
+
+Use `--model worldmirror --grouping covis` for the Orange experiments. The flag applies to
+the extractor and live inspector. The standalone exporter only needs `--grouping covis`.
+The selection methods below all use WorldMirror for inference. Each target is written
+once. Context may be reused by other groups.
+
+| Flag | Default cap | Selection | Priors directory under `nht/priors/` |
+| --- | ---: | --- | --- |
+| `--grouping covis` | 32 | Interleave within LiDAR-visible neighborhoods across all passes | `worldmirror_covis32` |
+| `--grouping local` or omitted | 8 | Original 128-camera shortlist and frustum overlap | `worldmirror_all` |
+| `--grouping planargs` | 40 | Whole-capture round-robin interleaving | `worldmirror_planargs40` |
+
+The [PlanarGS sampler](https://github.com/SJTU-ViSYS-team/PlanarGS/blob/main/run_geomprior.py)
+assigns successive images to groups modulo the group count. Applying that rule
+to our training split takes every 78th training image on Orange 4F and every
+70th on Office. This mode copies the grouping rule only. WorldMirror still
+uses the registered cameras and one LiDAR scale per group. For a large floor,
+some globally spaced views may have little overlap with any other group member.
+The [WorldMirror paper](https://arxiv.org/html/2604.14268v1) evaluates sparse
+8-view and dense 32-view inputs. The 32-view choice here is experimental.
+The paper's memory figures use other hardware and resolutions.
+
+The `covis` sampler projects the native scan into each camera on a 160 × 120
+selection grid and chooses up to 192 spatially spread first-hit samples. It
+tests every pair of training cameras, including later revisits, using projected
+depth agreement within 4 cm plus 2% of depth. An empty lookup pixel may use
+the closest foreground return within one pixel. It combines both directions
+by geometric mean. The parallax score counts shared samples with triangulation
+angles between 2° and 70°. These thresholds affect camera selection only.
+
+Up to half the group is assigned to targets chosen by shared surface coverage,
+motion and frame spacing. The remaining slots favor context for targets with
+little parallax, requiring shared surfaces with at least one target. The
+sampler can stop below the cap. If a camera has no peer with 7.5% shared
+support, its strongest weak match or closest pose is used as a fallback.
+`weak_context_indices` lists these registered camera indices. Held-out
+photos never participate. The first pass over LiDAR can take time before
+the first predictions appear.
+
+The full command automatically saves `groups.json` with the exact input
+and target indices for resuming. The terminal also compares selection
+statistics for the original groups, local groups at the new cap, global
+interleaving and the selected groups. This comparison runs before model
+inference and requires no other predictions. It reports the median number
+of peers with at least 7.5% parallax support and the percentage of targets
+with at least three such peers. A large count alone does not establish
+depth accuracy. To inspect the plan separately without loading weights, use
+
+```bash
+conda run --no-capture-output -n nht-worldmirror python -u scripts/prepare_worldmirror.py orange4f --gpu 0 --grouping covis --plan-only
+```
+
+Use `--group-size 24` with `--grouping covis` if a smaller GPU budget is
+needed. It selects a separate `worldmirror_covis24` directory. Use matching
+flags for the viewer. The exporter keeps the chosen cap during inference.
+
 ### Predict and extract all views
 
 Use separate terminals for the two scenes. Both commands launch the
@@ -444,29 +500,29 @@ is reused. A finished mesh directory is protected against replacement.
 source /opt/anaconda3/etc/profile.d/conda.sh &&
 conda activate nht-a100 &&
 cd ~/neural-harmonic-textures &&
-python -u scripts/extract_moge_mesh.py orange4f --gpu 0 --model worldmirror --fusion adaptive --prepare-missing
+python -u scripts/extract_moge_mesh.py orange4f --gpu 0 --model worldmirror --grouping covis --fusion adaptive --prepare-missing
 ```
 
 ```bash
 source /opt/anaconda3/etc/profile.d/conda.sh &&
 conda activate nht-a100 &&
 cd ~/neural-harmonic-textures &&
-python -u scripts/extract_moge_mesh.py orange_office --gpu 1 --model worldmirror --fusion adaptive --prepare-missing
+python -u scripts/extract_moge_mesh.py orange_office --gpu 1 --model worldmirror --grouping covis --fusion adaptive --prepare-missing
 ```
 
-To prepare predictions alone, run `conda run --no-capture-output -n nht-worldmirror python -u scripts/prepare_worldmirror.py orange4f --gpu 0`.
+To prepare predictions alone, run `conda run --no-capture-output -n nht-worldmirror python -u scripts/prepare_worldmirror.py orange4f --gpu 0 --grouping covis`.
 For a custom export use `--output` there and pass the same path as `--cache`
 to the inspector and extractor. Use a fresh folder for changes to camera
 groups, model, scale reference or resolution. `--checkpoint` accepts a local
 folder containing `config.json` and `model.safetensors`.
 
 Under `/data/3dgs_outputs/<scene>/nht/` the exporter writes
-`priors/worldmirror_all/<image>.npz` as each frame becomes available.
+`priors/worldmirror_covis32/<image>.npz` as each frame becomes available.
 The fields are depth in metres, camera normals, validity, depth confidence,
 joint camera indices, the group multiplier and scale-vote counts.
 Divide valid depth by `group_scale` to recover the original model scale.
 A final `manifest.json` identifies the image, pose, scan and model versions.
-The new mesh is `meshes/worldmirror_direct_adaptive/mesh.ply` with
+The new mesh is `meshes/worldmirror_direct_adaptive_covis32/mesh.ply` with
 `report.json` and `views.jsonl` alongside it.
 
 ### Inspect predictions before fusion
@@ -480,27 +536,48 @@ the advertised address. The default ports are 8120 and 8121 for MoGe-3 and
 
 ```bash
 python -u scripts/inspect_moge.py orange4f --gpu 0
-python -u scripts/inspect_moge.py orange4f --gpu 0 --model worldmirror
+python -u scripts/inspect_moge.py orange4f --gpu 0 --model worldmirror --grouping covis
 python -u scripts/inspect_moge.py orange_office --gpu 1
-python -u scripts/inspect_moge.py orange_office --gpu 1 --model worldmirror
+python -u scripts/inspect_moge.py orange_office --gpu 1 --model worldmirror --grouping covis
 ```
 
 Compare RGB, predicted Z, normals, projected scanner Z, Z residuals and
 neighbor agreement at the same pixel. Check the sides of shelves, the
 top and underside of desks, and glass. The initial WorldMirror view
 includes its group scale. An optional per-image fit is for inspection only.
-The neighbors for the consistency diagnostic are separate from the joint
-input cameras. The MoGe-3 inspector uses the existing all-view exports.
+Expand the network input list to see each camera's capture index offset and
+baseline in metres. A ready camera opens its own prediction. The consistency
+diagnostic has a separate list of neighbors. The MoGe-3 inspector uses the existing all-view exports.
 
-### Compare both predictors
+### Compare WorldMirror grouping strategies
+
+If the old and new exports are both complete, use the following from
+`nht-a100` to compare the 8-view run with the new 32-view run at matching
+model revision and resolution. Each command writes
+`nht/geometry_groups_comparison.json` for its scene.
+
+```bash
+python -u scripts/compare_nht_geometry.py orange4f --gpu 0 --compare-groups
+python -u scripts/compare_nht_geometry.py orange_office --gpu 1 --compare-groups
+```
+
+Use `--baseline-cache` or `--joint-cache` for a different pair. For example,
+compare `local32` and `covis32` to isolate selection at the same cap.
+The report includes depth near edges, prediction coverage and unoriented
+normal error on reliable local LiDAR plane fits. Depth is evaluated both
+with a fresh per-view scale on separate pixels and with the saved group
+scale. The latter is a scan-consistency check since group scaling used the
+scan. It can expose scale errors hidden by a fresh per-view alignment.
+
+### Compare MoGe-3 and WorldMirror
 
 Run after both prediction sets are complete. These commands can run before
 the meshes finish. Each produces `nht/geometry_comparison.json` in the scene
 output folder with aggregate and per-image results.
 
 ```bash
-python -u scripts/compare_nht_geometry.py orange4f --gpu 0
-python -u scripts/compare_nht_geometry.py orange_office --gpu 1
+python -u scripts/compare_nht_geometry.py orange4f --gpu 0 --joint-cache /data/3dgs_outputs/orange4f/nht/priors/worldmirror_covis32
+python -u scripts/compare_nht_geometry.py orange_office --gpu 1 --joint-cache /data/3dgs_outputs/orange_office/nht/priors/worldmirror_covis32
 ```
 
 The comparison undoes WorldMirror's group multiplier, samples both maps at

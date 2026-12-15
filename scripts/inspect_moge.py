@@ -102,6 +102,7 @@ class Inspector:
         self.status = dict(loading="Verifying training photos and intrinsics…")
         self.cams, inverse, _ = read_cameras(source, cache, spec, allow_missing=self.world)
         self.ids = list(self.cams)
+        self.train_index = {key: i for i, key in enumerate(self.ids)}
         self.side = spec["max_side"]
         self.spec, self.cache = spec, cache
         scan = source / "sparse/0/points3D.bin"
@@ -120,7 +121,8 @@ class Inspector:
                 points[ids] = torch.as_tensor(xyz[ids] - inverse[:3, 3], dtype=points.dtype, device=self.device)
             self.points = points
         self.metadata = dict(scene=args.scene, total=len(self.ids), backend=spec["backend"],
-                             group_size=spec.get("group_size"), model=Path(spec["model"]).name,
+                             group_size=spec.get("group_size"), grouping=spec.get("grouping"),
+                             model=Path(spec["model"]).name,
                              lidar=self.points is not None, max_depth=args.max_depth, neighbors=args.neighbors)
         self.refresh()
         print(f"Indexed {len(self.ids):,} training cameras · {cache}", flush=True)
@@ -194,12 +196,22 @@ class Inspector:
         if self.world:
             with np.load(cam["path"], allow_pickle=False) as data:
                 if "joint_camera_indices" in data:
-                    ids = data["joint_camera_indices"].tolist()
+                    indices = data["joint_camera_indices"]
+                    if indices.ndim != 1 or indices.dtype.kind not in "iu":
+                        raise ValueError(f"Invalid joint camera indices for {cam['name']}")
+                    ids = indices.tolist()
                     scale = float(data["group_scale"])
-                    if (key not in ids or any(i not in self.cams for i in ids)
+                    if (key not in ids or len(set(ids)) != len(ids) or any(i not in self.cams for i in ids)
                             or not np.isfinite(scale) or scale <= 0):
                         raise ValueError(f"Invalid training group for {cam['name']}")
+                    # Capture indices include the held-out positions. Stable training
+                    # indices, rather than offsets into a live file list, drive jumps.
+                    origin = cam["c2w"][:3, 3]
                     joint = dict(names=[self.cams[i]["name"] for i in ids], scale=scale,
+                                 indices=[self.train_index[i] for i in ids],
+                                 capture_offsets=[i - key for i in ids],
+                                 baselines_m=[float(np.linalg.norm(self.cams[i]["c2w"][:3, 3] - origin))
+                                              for i in ids],
                                  strict=int(data["scale_strict_views"]), fallback=int(data["scale_fallback_views"]))
         # Keep the cached normal and depth untouched. Cross-view support gets
         # a separate byte beside the three encoded camera-normal components.
@@ -251,9 +263,12 @@ class Handler(PreviewHandler):
 
 
 def main():
+    from nht_view_groups import add_group_options, configure_groups
+
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("scene", choices=tuple(PORTS))
     ap.add_argument("--model", choices=("moge3", "worldmirror"), default="moge3")
+    add_group_options(ap)
     ap.add_argument("--root", type=Path, default=Path("/data/3dgs_outputs"))
     ap.add_argument("--source", type=Path)
     ap.add_argument("--cache", type=Path)
@@ -268,6 +283,7 @@ def main():
     ap.add_argument("--public-host")
     ap.add_argument("--port", type=int)
     args = ap.parse_args()
+    configure_groups(args, ap)
     if (not 0 <= args.neighbors <= 8 or args.gpu < 0 or not np.isfinite(args.max_depth)
             or args.max_depth <= 0 or (args.port is not None and not 0 <= args.port <= 65535)):
         ap.error("Invalid port, GPU, neighbor count or projection range")

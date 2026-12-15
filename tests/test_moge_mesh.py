@@ -269,6 +269,38 @@ class DirectMeshTest(unittest.TestCase):
             self.assertLess(result["lidar_first_hit_consistency"]["median_abs_z"], .005)
             self.assertTrue((self.output / "worldmirror_direct_adaptive/mesh.ply").is_file())
 
+        # Export a distinct plan and check preflight, resume and metrics end to end.
+        from copy import copy
+        trial = copy(self.args)
+        trial.grouping = "covis"
+        trial.group_size = 32
+        trial.output = None
+        trial.cache = self.root / "orange4f/nht/priors/worldmirror_covis32"
+        trial.explicit_groups = True
+        trial.plan_only = True
+        wm.export(trial, lambda *_: self.fail("Plan-only must not load weights"))
+        self.assertTrue((trial.cache / "groups.json").exists())
+        self.assertFalse((trial.cache / "manifest.json").exists())
+        trial.plan_only = False
+        with patch("nht_view_groups.visibility", side_effect=AssertionError("Resume lost the plan")):
+            wm.export(trial, lambda *_: predict)
+        new_source, new_out, new_spec = mesh.input_paths(trial, self.root / trial.scene)
+        self.assertNotEqual(out, new_out)
+        self.assertEqual(new_spec["grouping"], "lidar-interleave-v1")
+        self.assertEqual(new_spec["group_size"], 32)
+        self.assertEqual(source, new_source)
+        with np.load(new_out / "1.png.npz") as data:
+            self.assertEqual(set(data["joint_camera_indices"]), set(range(1, 8)))
+        comparison = copy(self.args)
+        comparison.compare_groups = True
+        self.assertEqual(compare(comparison)["views"], 7)
+        if importlib.util.find_spec("open3d") and importlib.util.find_spec("pybind11"):
+            self.assertEqual(mesh.extract(trial)["grouping"], "lidar-interleave-v1")
+            self.assertTrue((self.output / "worldmirror_direct_adaptive_covis32/mesh.ply").is_file())
+        trial.group_size = 16
+        with self.assertRaisesRegex(ValueError, "grouping mismatch"):
+            mesh.input_paths(trial, self.root / trial.scene)
+
     def test_reject_wrong_views_or_fingerprint(self):
         for changed in (dict(inputs_sha256="stale"), dict(images=self.spec["images"][:-1]),
                         dict(depth_convention="range"), dict(camera_convention="opengl")):
