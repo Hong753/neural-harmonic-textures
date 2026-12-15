@@ -3,13 +3,15 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 arm="${1:-}"
-usage='Usage: bash scripts/train_a100_orange4f.sh fixed|discrete|continuous|planar|planar-moge|surface [GPU_ID]'
+usage='Usage: bash scripts/train_a100_orange4f.sh fixed|discrete|continuous|planar|planar-moge|surface|3dgs|3dgut [GPU_ID]'
 if (( $# > 2 )); then echo "$usage" >&2; exit 2; fi
 export NHT_LIDAR_PLANES=0 NHT_MOGE_SUPERVISION=0 NHT_SURFACE=0
+unset NHT_SH_CONTROL
 case "$arm" in
     fixed)      slot=0; export POSITION_POLICY=fixed ;;
     discrete)   slot=1; export POSITION_POLICY=fixed-split ;;
     continuous) slot=2; export POSITION_POLICY=warmup-split ;;
+    3dgs|3dgut) slot=0; export POSITION_POLICY=warmup-split NHT_SH_CONTROL="$arm" ;;
     planar)     slot=0; export POSITION_POLICY=warmup-split NHT_LIDAR_PLANES=1 ;;
     planar-moge) slot=0; export POSITION_POLICY=warmup-split NHT_LIDAR_PLANES=1 NHT_MOGE_SUPERVISION=1 ;;
     surface)    slot=0; export POSITION_POLICY=warmup-split NHT_SURFACE=1 ;;
@@ -50,6 +52,10 @@ if [[ ! "$STOP_STEP" =~ ^[1-9][0-9]{0,5}$ ]] || (( STOP_STEP > MAX_STEPS )); the
     exit 2
 fi
 run_name="$arm"
+if [[ -n "${NHT_SH_CONTROL:-}" ]]; then
+    out="${OUTPUT_ROOT:-/data/3dgs_outputs/$scene_name/nht}"
+    run_name="${arm}_continuous"
+fi
 if (( STOP_STEP < MAX_STEPS )); then run_name="${arm}_probe${STOP_STEP}"; fi
 export RESULT_DIR="${RESULT_DIR:-$out/$run_name}"
 unset LIDAR_PLY INIT_CAP CAP_MAX

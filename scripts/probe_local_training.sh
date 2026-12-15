@@ -29,6 +29,7 @@ log_file="$log_dir/training.log"
 echo "Live training log: $log_file"
 export NHT_PROBE_RESULT_FILE="$log_dir/result-path"
 extra_args=()
+[[ -z "${NHT_SH_CONTROL:-}" ]] || extra_args+=(--sh-control "$NHT_SH_CONTROL")
 if [[ "${NHT_SURFACE:-0}" == 1 ]]; then
     extra_args+=(--surface-targets "${SURFACE_TARGETS:?Missing surface targets directory}")
 fi

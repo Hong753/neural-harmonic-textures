@@ -247,6 +247,79 @@ Explore defaults to one output frame per registered camera. Orange4F has
 `recorded_gt_nht.mp4` shows the photographs and NHT renders side by side
 in filename order. All three files use the checkpoint printed at launch.
 
+## Train matched 3DGS and 3DGUT controls
+
+Use the existing `nht-a100` environment. From the experiment branch, run
+`git pull --ff-only` once. Run these commands in separate terminals.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+python -u scripts/run_rgb_controls.py orange4f --gpu 0 --gut-gpu 2
+```
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+python -u scripts/run_rgb_controls.py orange_office --gpu 1 --gut-gpu 3
+```
+
+Use the physical IDs of the GPUs allocated to you. Each process sees only
+its selected device. Omit `--gut-gpu` for 3DGS alone or give it the same
+ID as `--gpu` for sequential runs. For parallel runs the terminal displays
+3DGS progress and prints a command to follow the 3DGUT log.
+
+Both controls train from scratch using the Continuous geometry schedule
+above, the same seed, native images, all COLMAP LiDAR rows and no plane losses.
+The launcher uses the raw capture recorded by the Continuous run when available,
+otherwise `/data/colmap_scenes/<scene>`. Use `--source` to specify the raw
+capture on a different mount. Existing NHT weights are used only for video
+export if the NHT clips are missing.
+
+| Control | Projection and splatting | Color |
+| --- | --- | --- |
+| 3DGS | Standard gsplat EWA projection and 2D Gaussian evaluation | Spherical harmonics |
+| 3DGUT | Unscented transform and 3D Gaussian evaluation | Spherical harmonics |
+
+Both initialize the constant SH term from the COLMAP RGB values and higher
+terms to zero. The degree rises from 0 to 3 every 1,000 updates, with learning
+rates 0.0025 for the constant and 0.000125 for higher terms. The two controls
+differ only in the renderer flags. Comparing 3DGUT against Continuous NHT
+helps separate the effect of learned appearance from the choice of projection
+and Gaussian evaluation. Adaptive updates can yield different final populations.
+
+The launcher checks CUDA forward and backward at SH degrees 0 and 3 before
+loading the scene. Outputs go under `/data/3dgs_outputs/<scene>/nht/` in
+`3dgs_continuous/` and `3dgut_continuous/`. Each stores its own training log,
+`probe.json`, checkpoints and renders. Compare `stats/val_step119999.json`
+on all held-out views (443 for Orange4F, 398 for Orange Office).
+Repeated launches reuse completed runs and preserve partial runs. Move a
+partial directory aside before starting that control again.
+
+### RGB comparisons at 120k
+
+The default launch also exports 10 fps videos using FFmpeg and ffprobe.
+It uses the original Continuous and `planar-moge_all` results in either
+the moved or original output folders. The camera split, normalization,
+frame count and timing are checked before combining panels. Recorded videos
+include all registered poses. Novel videos use the shared seed-42 explore path,
+offset 1.25 and angle 35 degrees, with one frame per registered image.
+
+Under `nht/comparisons/120k_10fps/`, `plus_3dgs/` contains GT, 3DGS,
+NHT and NHT + Planes. The optional `plus_3dgs_3dgut/` version inserts
+3DGUT after 3DGS. Both novel versions omit GT. Original exports stay intact.
+
+For training only, add `--skip-video`. To export later from the checkout
+with `nht-a100` active, run the desired commands below. Replace `both` with
+either scene name to process a single scene.
+
+```bash
+python -u scripts/nht_compare.py both --gpu 0 --controls 3dgs
+python -u scripts/nht_compare.py both --gpu 0 --controls 3dgs 3dgut
+```
+
 ## Compare the four 120k meshes
 
 Run this setup once on the A100 host from the experiment branch.

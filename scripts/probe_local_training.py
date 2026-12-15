@@ -119,6 +119,8 @@ def select_training_indices(total, requested):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("variant", choices=("baseline", "no-opacity-reg"))
+    ap.add_argument("--sh-control", choices=("3dgs", "3dgut"),
+                    help="Use spherical-harmonic color with the native Continuous LiDAR schedule")
     ap.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
     ap.add_argument("--data-cache", type=Path)
     ap.add_argument("--data-factor", type=int, default=2)
@@ -175,6 +177,14 @@ def main():
     args = ap.parse_args()
     split_growth = args.position_policy in ("fixed-split", "warmup-split")
     warmup = args.position_policy in ("warmup", "warmup-split")
+    if args.sh_control:
+        if not (args.position_policy == "warmup-split" and args.colmap_lidar and args.uncapped
+                and args.data_factor == 1 and args.train_views == 0 and args.feature_adam == "gpu"
+                and args.variant == "no-opacity-reg" and args.scene_profile in (None, "large50")
+                and args.result_dir is not None):
+            ap.error("--sh-control requires the full native Continuous recipe and a dedicated --result-dir")
+        if args.lidar_planes or args.moge_supervision or args.surface_targets:
+            ap.error("SH controls exclude all additional planar and geometric supervision")
     if args.surface_targets:
         if not (args.position_policy == "warmup-split" and args.uncapped and args.colmap_lidar
                 and args.data_factor == 1 and args.train_views == 0 and args.feature_adam == "gpu"):
@@ -294,14 +304,24 @@ def main():
     values = make_probe_config(asdict(defaults), args.variant, result, args.stop_step)
     values["strategy"] = MCMCStrategy(**values["strategy"])
     cfg = Config(**values)
+    control = None
+    if args.sh_control:
+        from nht_sh_control import SHControl
+        control = SHControl(args.sh_control, cfg)
+        print(f"Continuous control: {args.sh_control} | SH degree 0 to 3 | "
+              f"with_ut={cfg.with_ut} | with_eval3d={cfg.with_eval3d}", flush=True)
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is unavailable; activate the nht environment")
+    if control is not None:
+        control.check_cuda()
     full_schedule = args.stop_step == cfg.max_steps
 
     class ProbeComplete(Exception):
         pass
 
     class ProbeRunner(Runner):
+        sh_control = control
+
         def create_initial_splats(self, parser, feature_module, **kwargs):
             cloud = parser
             self.lidar_provenance = None
@@ -400,6 +420,10 @@ def main():
     # The upstream Runner resets all RNGs to seed 42 before initializing.
     runner = ProbeRunner(0, 0, 1, cfg)
     initial_count = len(runner.splats["means"])
+    if control is not None:
+        if (set(runner.splats) != {"means", "scales", "quats", "opacities", "sh0", "shN"}
+                or initial_count != len(runner.parser.points) or runner.deferred_optimizers):
+            raise RuntimeError("Invalid SH initialization or an unexpected deferred optimizer")
     if args.feature_adam == "host":
         from nht_host_feature_adam import HostFeatureAdam
         host_gib = runner.splats["features"].numel() * 12 / (1024 ** 3)
@@ -574,6 +598,8 @@ def main():
     }
     if args.position_policy != "free":
         metadata["position_schedule"] = runner.position_policy.metadata(runner)
+    if control is not None:
+        metadata["sh_control"] = control.metadata()
     if split_growth:
         metadata["position_schedule"]["mcmc_clock_origin"] = None
         metadata["lidar_split_growth"] = runner.lidar_growth.metadata()
@@ -614,6 +640,8 @@ def main():
     if args.surface_targets:
         metadata.update(surface_supervision=surface.metadata(), surface_growth=surface_growth.metadata())
     metadata["final_health"] = health_report(runner.splats, cfg.strategy.min_opacity)
+    if control is not None:
+        metadata["sh_control"] = control.metadata()
     if split_growth:
         metadata["lidar_split_growth"] = runner.lidar_growth.metadata()
     if args.position_policy == "fixed-split":

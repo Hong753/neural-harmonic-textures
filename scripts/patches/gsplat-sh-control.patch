@@ -1,0 +1,150 @@
+--- a/examples/simple_trainer_nht.py
++++ b/examples/simple_trainer_nht.py
+@@ -535,7 +535,8 @@
+             )
+ 
+         deferred_feature_dim = cfg.deferred_opt_feature_dim
+-        self.feature_module = HarmonicFeatures(
++        self.sh_control = getattr(self, "sh_control", None)
++        self.feature_module = self.sh_control or HarmonicFeatures(
+             feature_dim=deferred_feature_dim,
+             feature_lr=cfg.deferred_features_lr,
+             features_init_min=cfg.deferred_features_init_min,
+@@ -565,7 +566,8 @@
+         )
+         print("Model initialized. Number of GS:", len(self.splats["means"]))
+ 
+-        self.nht_scene = GaussianNHTScene.from_splats(self.splats, id="nht_scene")
++        if self.sh_control is None:
++            self.nht_scene = GaussianNHTScene.from_splats(self.splats, id="nht_scene")
+ 
+         self.cfg.strategy.check_sanity(self.splats, self.optimizers)
+         self.strategy_state = self.cfg.strategy.initialize_state()
+@@ -603,28 +605,29 @@
+         self.deferred_optimizers = []
+         self._hashgrid_grad_scale = None
+         deferred_feature_dim = cfg.deferred_opt_feature_dim
+-        self.deferred_module = DeferredShaderModule(
+-            feature_dim=deferred_feature_dim,
+-            enable_view_encoding=cfg.deferred_opt_enable_view_encoding,
+-            view_encoding_type=cfg.deferred_opt_view_encoding_type,
+-            mlp_hidden_dim=cfg.deferred_mlp_hidden_dim,
+-            mlp_num_layers=cfg.deferred_mlp_num_layers,
+-            sh_degree=cfg.deferred_opt_sh_degree,
+-            sh_scale=cfg.deferred_opt_sh_scale,
+-            fourier_num_freqs=cfg.deferred_opt_fourier_num_freqs,
+-            primitive_type=cfg.primitive_type,
+-            center_ray_encoding=cfg.deferred_opt_center_ray_encoding,
+-            auxiliary_output_dim=self.aov_output_dim,
+-        ).to(self.device)
+-        self.deferred_optimizers = [
+-            torch.optim.Adam(
+-                self.deferred_module.parameters(),
+-                lr=cfg.deferred_mlp_lr * math.sqrt(cfg.batch_size),
+-                weight_decay=cfg.deferred_opt_reg,
+-            ),
+-        ]
+-        if world_size > 1:
+-            self.deferred_module = DDP(self.deferred_module)
++        if self.sh_control is None:
++            self.deferred_module = DeferredShaderModule(
++                feature_dim=deferred_feature_dim,
++                enable_view_encoding=cfg.deferred_opt_enable_view_encoding,
++                view_encoding_type=cfg.deferred_opt_view_encoding_type,
++                mlp_hidden_dim=cfg.deferred_mlp_hidden_dim,
++                mlp_num_layers=cfg.deferred_mlp_num_layers,
++                sh_degree=cfg.deferred_opt_sh_degree,
++                sh_scale=cfg.deferred_opt_sh_scale,
++                fourier_num_freqs=cfg.deferred_opt_fourier_num_freqs,
++                primitive_type=cfg.primitive_type,
++                center_ray_encoding=cfg.deferred_opt_center_ray_encoding,
++                auxiliary_output_dim=self.aov_output_dim,
++            ).to(self.device)
++            self.deferred_optimizers = [
++                torch.optim.Adam(
++                    self.deferred_module.parameters(),
++                    lr=cfg.deferred_mlp_lr * math.sqrt(cfg.batch_size),
++                    weight_decay=cfg.deferred_opt_reg,
++                ),
++            ]
++            if world_size > 1:
++                self.deferred_module = DDP(self.deferred_module)
+ 
+         self._inference_renderer = None
+         if cfg.nht_fused:
+@@ -1001,6 +1004,8 @@
+         use_fused: Optional[bool] = None,
+         **kwargs,
+     ) -> Tuple[Tensor, Tensor, Dict]:
++        if self.sh_control is not None:
++            return self.sh_control.render(self.splats, camtoworlds, Ks, width, height, masks=masks)
+         # use_fused overrides cfg.nht_fused per call: callers that need outputs
+         # the fused kernel cannot produce (depth/normal channels, per-Gaussian
+         # info) pass False; the viewer's fused toggle passes True/False.
+@@ -1301,6 +1306,8 @@
+             if cfg.pose_opt:
+                 camtoworlds = self.pose_adjust(camtoworlds, image_ids)
+ 
++            if self.sh_control is not None:
++                self.sh_control.set_step(step)
+             # forward
+             renders, alphas, info = self.rasterize_splats(
+                 camtoworlds=camtoworlds,
+@@ -1511,31 +1518,34 @@
+                         data["pose_adjust"] = self.pose_adjust.module.state_dict()
+                     else:
+                         data["pose_adjust"] = self.pose_adjust.state_dict()
+-                if world_size > 1:
+-                    deferred_sd = self.deferred_module.module.state_dict()
++                if self.sh_control is not None:
++                    data["sh_control"] = self.sh_control.metadata()
+                 else:
+-                    deferred_sd = self.deferred_module.state_dict()
+-                data["deferred_module"] = cast_state_dict_to_fp16(
+-                    deferred_sd, prefix="backbone."
+-                )
+-                dm = self._deferred_mod()
+-                data["deferred_module_config"] = {
+-                    "feature_dim": dm.feature_dim,
+-                    "enable_view_encoding": dm.enable_view_encoding,
+-                    "view_encoding_type": dm.view_encoding_type,
+-                    "mlp_hidden_dim": dm.mlp_hidden_dim,
+-                    "mlp_num_layers": dm.mlp_num_layers,
+-                    "sh_degree": dm.view_sh_degree,
+-                    "sh_scale": dm.sh_scale,
+-                    "fourier_num_freqs": dm.fourier_num_freqs,
+-                    "primitive_type": dm.primitive_type,
+-                    "center_ray_encoding": dm.center_ray_encoding,
+-                    "auxiliary_output_dim": dm.auxiliary_output_dim,
+-                }
+-                if self._ema_shadow is not None:
+-                    data["deferred_ema"] = cast_state_dict_to_fp16(
+-                        self._ema_shadow, prefix="backbone."
++                    if world_size > 1:
++                        deferred_sd = self.deferred_module.module.state_dict()
++                    else:
++                        deferred_sd = self.deferred_module.state_dict()
++                    data["deferred_module"] = cast_state_dict_to_fp16(
++                        deferred_sd, prefix="backbone."
+                     )
++                    dm = self._deferred_mod()
++                    data["deferred_module_config"] = {
++                        "feature_dim": dm.feature_dim,
++                        "enable_view_encoding": dm.enable_view_encoding,
++                        "view_encoding_type": dm.view_encoding_type,
++                        "mlp_hidden_dim": dm.mlp_hidden_dim,
++                        "mlp_num_layers": dm.mlp_num_layers,
++                        "sh_degree": dm.view_sh_degree,
++                        "sh_scale": dm.sh_scale,
++                        "fourier_num_freqs": dm.fourier_num_freqs,
++                        "primitive_type": dm.primitive_type,
++                        "center_ray_encoding": dm.center_ray_encoding,
++                        "auxiliary_output_dim": dm.auxiliary_output_dim,
++                    }
++                    if self._ema_shadow is not None:
++                        data["deferred_ema"] = cast_state_dict_to_fp16(
++                            self._ema_shadow, prefix="backbone."
++                        )
+                 if self.post_processing_module is not None:
+                     data["post_processing"] = self.post_processing_module.state_dict()
+                 torch.save(
