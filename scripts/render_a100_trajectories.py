@@ -57,7 +57,7 @@ def latest_continuous_checkpoint(root, update):
 
 
 @contextmanager
-def video_writer(path, size, fps, *, grayscale=False):
+def video_writer(path, size, fps, *, grayscale=False, preset="veryfast", crf=17):
     """Stream full-resolution frames. Publish the MP4 only after ffmpeg finalizes it."""
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
@@ -70,7 +70,7 @@ def video_writer(path, size, fps, *, grayscale=False):
                "-f", "rawvideo", "-pix_fmt", "gray" if grayscale else "rgb24",
                "-s", f"{w}x{h}", "-framerate", str(fps), "-i", "pipe:0", "-an",
                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-               "-c:v", "libx264", "-threads", "4", "-preset", "veryfast", "-crf", "17",
+               "-c:v", "libx264", "-threads", "4", "-preset", preset, "-crf", str(crf),
                "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(encoded)]
         with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
             def write(frame):

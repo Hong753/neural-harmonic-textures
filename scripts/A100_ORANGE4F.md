@@ -246,3 +246,64 @@ Explore defaults to one output frame per registered camera. Orange4F has
 `explore_rgb.mp4` and `explore_alpha.mp4` use the same novel poses.
 `recorded_gt_nht.mp4` shows the photographs and NHT renders side by side
 in filename order. All three files use the checkpoint printed at launch.
+
+## Compare the four 120k meshes
+
+Run this setup once on the A100 host from the experiment branch.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+python -m pip install 'warp-lang==1.9.1' &&
+(python -c 'import open3d' || python -m pip install 'open3d-cpu==0.19.0')
+```
+
+With `nht-a100` active, run each command in a separate terminal from the checkout.
+Both commands use the same camera paths and frame rate as `scripts/nht_compare.py`.
+
+```bash
+python -u scripts/nht_mesh_compare.py orange4f --gpu 0
+python -u scripts/nht_mesh_compare.py orange_office --gpu 1
+```
+
+| Scene | NHT | NHT + Planes | Frames per path |
+| --- | --- | --- | ---: |
+| Orange 4F | `continuous_retry1` | `planar-moge_all` | 3,539 |
+| Orange Office | `continuous` | `planar-moge_all` | 3,180 |
+
+The script looks in both the moved `nht` tree and the original
+`3dgs_finetuning/a100_nht_native120k` tree. It never launches training.
+
+- The default reuses paired exports from `meshes/update_120000/` if their
+  reports agree on the extraction settings. These exports can include direct
+  scan and surface-prior fusion. The report in each mesh directory records
+  which inputs were used.
+- When a compatible pair is missing, the script extracts the two meshes from
+  checkpoint depths into each run's `meshes/rendered_depth/update_120000/`.
+  It reuses completed depth-only meshes. Pass `--source rendered` for both
+  scenes to isolate the learned geometry even when assisted meshes exist.
+  Pass `--source existing` to forbid extraction.
+- Depth-only extraction uses training views, alpha of at least 0.8, agreement
+  with an independent training camera, and a depth discontinuity filter.
+  The TSDF grid uses 0.02 source units per voxel, a maximum depth of 20
+  source units and a maximum render side of 1,024 pixels. It adds no sensor
+  or predicted depth during fusion. Both models retain their original
+  LiDAR initialization and training supervision.
+
+The headless renderer traces the original triangles with four subpixel rays,
+matching camera intrinsics and lighting, and dark background on a miss.
+The recorded video shows the source photo, NHT mesh and NHT + Planes mesh.
+The novel video shows both meshes on the same seeded exploration path
+(seed 42, offset scale 1.25, angle 35 degrees). Both are H.264 at 10 FPS,
+medium preset and CRF 22.
+
+Outputs go under
+`/data/3dgs_outputs/<scene>/nht/comparisons/120k_10fps/meshes/`.
+The two MP4s end in `_mesh_recorded.mp4` and `_mesh_novel.mp4`.
+The `previews/` folder contains individual first-frame PNGs and the labeled
+comparisons. Use `--preview-only` for the PNGs alone, `--path recorded` or
+`--path novel` for one trajectory, and `--style normals` or `--style color`
+for camera-space normals or fused vertex colors in a separate subfolder.
+After changing input meshes, use `--out PATH` to keep exports separate.

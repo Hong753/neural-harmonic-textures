@@ -1,4 +1,4 @@
-"""Extract a colored mesh from a surface-NHT checkpoint and its calibrated training views."""
+"""Fuse a checkpoint's rendered depths, optionally assisted by calibrated surface targets."""
 
 import argparse
 from collections import Counter
@@ -269,7 +269,6 @@ def extract(args):
     import torch
     from nht_checkpoint_renderer import CheckpointRenderer
     from nht_prior_depth_render import render_prior_depth
-    from nht_surface_targets import SurfaceTargets
     from nht_trajectory_dataset import load_recorded_cameras
     try:
         import open3d as o3d
@@ -277,7 +276,11 @@ def extract(args):
         raise RuntimeError("Install mesh support in nht-a100: python -m pip install open3d-cpu==0.19.0") from exc
     run = args.run.expanduser().resolve()
     step, checkpoint = select_checkpoint(run, args.update)
-    output = args.output or run / "meshes" / f"update_{step}"
+    rendered_only = args.targets is None
+    parent = run / "meshes"
+    if rendered_only:
+        parent /= "rendered_depth"
+    output = args.output or parent / f"update_{step}"
     if output.exists():
         raise FileExistsError(f"Mesh destination already exists. Use --output to choose another: {output}")
     probe = json.loads((run / "probe.json").read_text())
@@ -285,25 +288,36 @@ def extract(args):
     transform = np.asarray(probe["lidar"]["colmap_to_training"], np.float64)
     scale, inverse = similarity(transform)
     cameras = load_recorded_cameras(run)
-    targets = SurfaceTargets(args.targets)
-    meta = targets.metadata
-    if probe.get("surface_targets") and Path(probe["surface_targets"]).resolve() != args.targets.resolve():
-        raise ValueError("Use the same surface targets that were recorded in probe.json")
-    if (Path(meta["source_scene"]).resolve() != Path(probe["source_scene"]).resolve()
-            or not np.allclose(meta["colmap_to_training"], transform, rtol=1e-6, atol=1e-7)):
-        raise ValueError("Surface targets belong to a different scene or normalization")
+    views = {}
+    meta = {}
+    if not rendered_only:
+        from nht_surface_targets import SurfaceTargets
+        targets = SurfaceTargets(args.targets)
+        meta, views = targets.metadata, targets.views
+        if probe.get("surface_targets") and Path(probe["surface_targets"]).resolve() != args.targets.resolve():
+            raise ValueError("Use the same surface targets that were recorded in probe.json")
+        if (Path(meta["source_scene"]).resolve() != Path(probe["source_scene"]).resolve()
+                or not np.allclose(meta["colmap_to_training"], transform, rtol=1e-6, atol=1e-7)):
+            raise ValueError("Surface targets belong to a different scene or normalization")
     auto_depth = args.max_depth is None
     if auto_depth:
-        args.max_depth = scene_depth_limit(meta, targets.views, scale)
+        args.max_depth = 20. if rendered_only else scene_depth_limit(meta, views, scale)
     if args.max_depth <= 4 * args.voxel_size:
         raise ValueError("Depth range must exceed the four-voxel TSDF truncation band")
     train_ids = [i for i in range(len(cameras.names)) if i % cfg.get("test_every", 8)]
     subset = run / "training_subset.json"
     if subset.is_file():
         train_ids = json.loads(subset.read_text())["parser_indices"]
-    if (train_ids != list(meta["train_indices"]) or len(set(train_ids)) != len(train_ids)
+    if (not train_ids or (not rendered_only and train_ids != list(meta["train_indices"]))
+            or len(set(train_ids)) != len(train_ids)
             or any(not 0 <= i < len(cameras.names) or not i % cfg.get("test_every", 8) for i in train_ids)):
         raise ValueError("Target training split does not match the run")
+    if rendered_only:
+        if len(train_ids) != probe.get("train_views", len(train_ids)):
+            raise ValueError("The training camera count disagrees with probe.json")
+        held_out = set(probe.get("validation_all_images", []))
+        if any(cameras.names[i] in held_out for i in train_ids):
+            raise ValueError("Refusing to fuse a held-out camera")
     renderer = CheckpointRenderer(checkpoint, cfg)
     if renderer.step + 1 != step:
         raise ValueError("Checkpoint payload update does not match its filename")
@@ -329,7 +343,7 @@ def extract(args):
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".nht-mesh-") as tmp:
         tmp = Path(tmp)
         scan = None
-        if args.lidar_source == "native":
+        if not rendered_only and args.lidar_source == "native":
             from nht_mesh_lidar import MeshLiDAR
             scan_dir = tmp / "scan"
             scan_dir.mkdir()
@@ -354,7 +368,7 @@ def extract(args):
         rng = np.random.default_rng(42)
         with (stage / "views.jsonl").open("w") as log:
             for i in tqdm(train_ids, desc="Fusing training cameras", unit="view"):
-                view = targets.views[i] if i in targets.views else None
+                view = views[i] if i in views else None
                 if view is not None and view.name != cameras.names[i]:
                     raise ValueError(f"Target camera identity differs at index {i}")
                 z, alpha, K = render_z(i, args.max_side)
@@ -366,19 +380,21 @@ def extract(args):
                 render_only = (alpha >= .8) & ~((weight >= .35) & (target > 0) & (target < args.max_depth))
                 support = render_support(np.where(render_only, z, 0), K, poses[i],
                                          (reference(n) for n in neighbors[i]), args.voxel_size)
-                measured_band = np.maximum(1.5 * args.voxel_size, .02 * lidar)
-                affirmed = (((alpha >= .8) & (np.abs(z - lidar) <= measured_band))
-                            | ((weight >= .35) & (np.abs(target - lidar) <= measured_band)))
-                blocked = (((alpha >= .25) & (z > 0) & (z + measured_band < lidar))
-                           | ((weight >= .35) & (target > 0) & (target + measured_band < lidar)))
-                lidar_support = render_support(np.where(affirmed | blocked, 0, lidar), K, poses[i],
-                                               (reference(n) for n in neighbors[i]), args.voxel_size)
-                if args.qc_lidar_per_view:
+                lidar_support = None
+                if not rendered_only:
+                    measured_band = np.maximum(1.5 * args.voxel_size, .02 * lidar)
+                    affirmed = (((alpha >= .8) & (np.abs(z - lidar) <= measured_band))
+                                | ((weight >= .35) & (np.abs(target - lidar) <= measured_band)))
+                    blocked = (((alpha >= .25) & (z > 0) & (z + measured_band < lidar))
+                               | ((weight >= .35) & (target > 0) & (target + measured_band < lidar)))
+                    lidar_support = render_support(np.where(affirmed | blocked, 0, lidar), K, poses[i],
+                                                   (reference(n) for n in neighbors[i]), args.voxel_size)
+                if not rendered_only and args.qc_lidar_per_view:
                     qc_samples.append(lidar_test_rays(lidar, K, poses[i], args.max_depth, args.qc_lidar_per_view, rng))
                 depth, use_photo, metrics = fuse_depth(z, alpha, support, target, weight, lidar,
                                                        args.voxel_size, args.max_depth, lidar_support)
                 metrics.update(projected_scan_pixels=int((lidar > 0).sum()),
-                               crossview_scan_support=int(lidar_support.sum()))
+                               crossview_scan_support=0 if lidar_support is None else int(lidar_support.sum()))
                 totals.update(metrics)
                 accepted += int(metrics["integrated"] > 0)
                 log.write(json.dumps(dict(index=i, camera=cameras.names[i], **metrics)) + "\n")
@@ -392,11 +408,13 @@ def extract(args):
         mesh_stats = finish_mesh(o3d, volume, inverse, stage, args.min_component_area,
                                  qc_samples=qc_samples, voxel_size=args.voxel_size)
         report = dict(checkpoint=str(checkpoint), update=step, source_scene=probe["source_scene"],
-                      targets=str(args.targets.resolve()), coordinate_frame="original COLMAP world",
+                      targets=None if rendered_only else str(args.targets.resolve()), coordinate_frame="original COLMAP world",
                       voxel_size_source_units=args.voxel_size, truncation_source_units=4 * args.voxel_size,
                       max_depth_source_units=args.max_depth, max_side=args.max_side,
-                      depth_limit_selection="p99 of camera p99.5 confirmed z, 10% margin, floor 12 source units" if auto_depth else "explicit",
-                      qc_lidar_per_view=args.qc_lidar_per_view, lidar_source=args.lidar_source,
+                      depth_limit_selection=("explicit" if not auto_depth else "fixed 20 source units" if rendered_only
+                                             else "p99 of camera p99.5 confirmed z, 10% margin, floor 12 source units"),
+                      qc_lidar_per_view=0 if rendered_only else args.qc_lidar_per_view,
+                      lidar_source="none" if rendered_only else args.lidar_source,
                       native_scan_rows=int(scan.count) if scan is not None else None,
                       native_scan_file=str(scan.source_path) if scan is not None else None,
                       filters=dict(min_render_alpha=.8, min_prior_weight=.35, min_occluder_alpha=.25,
@@ -404,7 +422,8 @@ def extract(args):
                                    render_only="at least one agreeing train camera and more agreements than free-space contradictions",
                                    lidar_mesh_qc_band="max(2 voxels, 2% of measured z)"),
                       training_units_per_source_unit=scale, training_cameras=len(train_ids), integrated_cameras=accepted,
-                      min_component_area=args.min_component_area, colors="NHT RGB; training photos for prior-only samples",
+                      min_component_area=args.min_component_area,
+                      colors="NHT RGB" if rendered_only else "NHT RGB; training photos for prior-only samples",
                       totals=dict(totals), **mesh_stats)
         (stage / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
         stage.rename(output)
@@ -414,11 +433,14 @@ def extract(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--run", type=Path, required=True)
-    ap.add_argument("--targets", type=Path, required=True, help="Dense targets used to train this scene")
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--targets", type=Path, help="Dense targets used to train this scene")
+    source.add_argument("--render-only", action="store_true",
+                        help="Fuse only multiview-supported checkpoint depths. No scan or surface targets at extraction.")
     ap.add_argument("--update", type=int, help="One-based checkpoint update (default: latest completed)")
-    ap.add_argument("--output", type=Path, help="New directory, defaults to RUN/meshes/update_N")
+    ap.add_argument("--output", type=Path, help="Defaults to RUN/meshes/[rendered_depth/]update_N")
     ap.add_argument("--voxel-size", type=float, default=.02, help="TSDF cell size in original LiDAR/COLMAP units")
-    ap.add_argument("--max-depth", type=float, help="Maximum camera-z in original LiDAR/COLMAP units; default uses confirmed scene depth with a 12-unit floor")
+    ap.add_argument("--max-depth", type=float, help="Maximum camera-z in COLMAP units. Default 20 with --render-only, otherwise inferred from targets.")
     ap.add_argument("--max-side", type=int, default=1024, help="Longest render dimension, capped at native resolution")
     ap.add_argument("--lidar-source", choices=("native", "targets"), default="native",
                     help="Project all native points3D or reuse the sparse returns in surface targets")
