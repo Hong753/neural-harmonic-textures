@@ -72,6 +72,52 @@ class PreviewTest(unittest.TestCase):
         self.view.next_scan = 0
         self.assertEqual([m["step"] for m in self.view.catalog()["models"]], [120000, 7000, 120000])
 
+    def moge_mesh(self, suffix="", **overrides):
+        directory = self.parent / "nht/meshes" / ("moge3_direct" + suffix)
+        directory.mkdir(parents=True)
+        info = dict(scene="orange4f", method="moge3_direct", scale_mode="metric",
+                    source_scene=str(self.raw), coordinate_frame="original COLMAP world")
+        info.update(overrides)
+        (directory / "report.json").write_text(json.dumps(info))
+        (directory / "mesh.ply").write_bytes(b"ply")
+        return directory
+
+    def test_moge_meshes_without_checkpoints_share_normalized_camera(self):
+        for run in (self.ref, self.planar):
+            (run / "ckpts/ckpt_119999_rank0.pt").unlink()
+            (run / "ckpts").rmdir()
+        self.assertFalse(self.view.catalog()["models"])
+        default = self.moge_mesh()
+        self.moge_mesh("_lidar", scale_mode="lidar")
+        self.moge_mesh("_manual_2x", scale_mode="manual")
+        (default.parent / "moge3_direct_alias").symlink_to(default, target_is_directory=True)
+        self.view.next_scan = 0
+        public = self.view.catalog()
+        self.assertEqual(public["notices"], [])
+        self.assertEqual([m["name"] for m in public["models"]],
+                         ["MoGe-3 · Mesh", "MoGe-3 · Mesh · lidar", "MoGe-3 · Mesh · manual 2x"])
+        view = live.camera(self.scene, 3, [.1, .2, .3], .3, .1, 128)
+        renderer = type("Fake", (), {"render": lambda self, pose, *_: pose})()
+        for model in self.view.models.values():
+            self.assertEqual((model.kind, model.update), ("mesh", 0))
+            np.testing.assert_allclose(model.transform, self.scene.transform)
+            np.testing.assert_allclose(draw(model, renderer, *view), view[0])
+
+    def test_moge_report_isolation_and_partial_publication(self):
+        self.moge_mesh()
+        self.moge_mesh("_bad_scene", scene="orange_office")
+        self.moge_mesh("_bad_source", source_scene=str(self.root / "another_scene"))
+        self.moge_mesh("_bad_frame", coordinate_frame="normalized")
+        self.moge_mesh("_bad_method", method="nht")
+        self.moge_mesh("_bad_scale", scale_mode="unknown")
+        (self.moge_mesh("_bad_json") / "report.json").write_text("{")
+        (self.moge_mesh("_partial") / "report.json").unlink()
+        (self.moge_mesh("_empty") / "mesh.ply").write_bytes(b"")
+        self.moge_mesh("other")
+        data = self.view.catalog()
+        self.assertEqual([m["name"] for m in data["models"]], ["NHT", "NHT + Planes", "MoGe-3 · Mesh"])
+        self.assertEqual(len(data["notices"]), 6)
+
     def test_render_identical_pose_and_gt_restriction(self):
         ids = [m["id"] for m in self.view.catalog()["models"]]
         req = dict(ids=ids, index=1, yaw=.1, pitch=-.2, offset=[1., 0., 0.], width=128, lossless=True)

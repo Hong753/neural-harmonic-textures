@@ -209,6 +209,41 @@ class LiveScene:
                             signature(mesh), 4 + priority, {})
                 break
 
+    def moge_meshes(self, notices):
+        """Find scene-level MoGe-3 exports independently of saved Gaussian checkpoints."""
+        seen = set()
+        sources = (self.raw, Path(self.probe["source_scene"]).resolve())
+        for directory in sorted((self.parent / "nht/meshes").glob("moge3_direct*")):
+            match = re.fullmatch(r"moge3_direct(?:_(.+))?", directory.name)
+            if not match or directory.is_symlink():
+                continue
+            mesh, report = directory / "mesh.ply", directory / "report.json"
+            try:
+                if not mesh.is_file() or not report.is_file() or mesh.is_symlink() or report.is_symlink():
+                    continue
+                stamp = signature(mesh)
+                device, inode, size, _ = stamp
+                if not size or (device, inode) in seen:
+                    continue
+                info = json.loads(report.read_text())
+                if (not isinstance(info, dict) or info.get("method") != "moge3_direct"
+                        or info.get("scene") != self.scene
+                        or info.get("coordinate_frame") != "original COLMAP world"
+                        or info.get("scale_mode") not in ("metric", "lidar", "manual")):
+                    raise ValueError("Invalid MoGe-3 mesh report for this scene or coordinate frame")
+                source = Path(info["source_scene"])
+                if not source.is_absolute() or source.resolve() not in sources:
+                    raise ValueError("MoGe-3 mesh belongs to a different capture")
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+                notices.append(f"{self.relative(directory)} · {exc}")
+                continue
+            seen.add((device, inode))
+            label = "MoGe-3 · Mesh"
+            if match[1]:
+                label += " · " + match[1].replace("_", " ")
+            # MeshRenderer transforms world vertices once. draw() keeps the normalized camera.
+            yield Model(mesh, directory, "mesh", label, 0, self.transform, stamp, 6, {})
+
     def scan(self):
         found, notices = {}, []
         overrides = []
@@ -234,6 +269,8 @@ class LiveScene:
                     notices.append(f"{self.relative(run)} · No complete {method} PLY or SH checkpoint found")
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 notices.append(f"{self.relative(run)} · {exc}")
+        for model in self.moge_meshes(notices):
+            found.setdefault(model.key, model)
         items = sorted(found.values(), key=lambda m: (m.priority, m.label, -m.update))
         return {m.key: m for m in items}, notices
 

@@ -247,6 +247,83 @@ Explore defaults to one output frame per registered camera. Orange4F has
 `recorded_gt_nht.mp4` shows the photographs and NHT renders side by side
 in filename order. All three files use the checkpoint printed at launch.
 
+## Direct MoGe-3 meshes
+
+This comparison produces one standalone colored mesh per scene from the
+raw MoGe-3 depth and normal predictions. It uses the original registered
+camera poses and RGB images. It needs no Gaussian checkpoint, plane masks,
+plane fitting or surface targets. The default assumes that both the camera
+translations and the predicted camera-Z maps are in metres.
+
+Run this setup once on the experiment branch. Warp is only needed to view
+meshes in the live preview.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+(python -c 'import open3d' || python -m pip install 'open3d-cpu==0.19.0') &&
+(python -c 'import warp' || python -m pip install 'warp-lang==1.9.1')
+```
+
+Run each scene in its own terminal. Use the physical GPU ID for each.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+python -u scripts/extract_moge_mesh.py orange4f --gpu 0 --prepare-missing
+```
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+python -u scripts/extract_moge_mesh.py orange_office --gpu 1 --prepare-missing
+```
+
+The script searches for the existing all-view `priors/planargs_all/moge3`
+and `priors/layout_all/moge3` exports in the NHT and original training
+directories. It checks the full training split, RGB fingerprint and
+intrinsics. It excludes every eighth registered filename starting at index
+zero, including from neighbor selection. Use `--cache PATH` to select an
+export directory or `--source PATH` to point to a moved COLMAP capture.
+
+`--prepare-missing` uses the existing `nht-moge3` Conda environment only
+when maps need to be generated. A fresh export goes under
+`/data/3dgs_outputs/<scene>/nht/priors/moge3_all/`. If the model environment
+is absent, install it once with `bash scripts/setup_nht_plane_model.sh moge3`.
+
+The GPU checks each depth sample against up to six other training cameras.
+It compares the normals in a common frame, and uses their local tangent
+planes to refine the source depth. A closer surface in another camera can
+occlude a valid point. A farther surface counts against the point. At
+least one other camera must agree, and agreements must outnumber conflicts.
+Open3D then fuses the accepted maps with the registered RGB on the CPU.
+Defaults use a 1024-pixel maximum side, 2 cm voxels, 8 cm truncation and a
+20 m depth limit. Use `--min-support 2` for stricter filtering with a
+possible loss of coverage. Use `--output` for any repeat experiment.
+
+Find `mesh.ply`, `report.json` and `views.jsonl` under
+`/data/3dgs_outputs/<scene>/nht/meshes/moge3_direct/`. The report gives the
+number of integrated views and rejected cameras by reason. The mesh is in
+the original COLMAP world frame. Existing outputs are preserved.
+
+To test depth-scale drift, repeat the commands with `--scale-mode lidar`.
+This writes a separate `moge3_direct_lidar/` result. It uses nearest
+projected returns from the original `points3D.bin` to estimate one robust
+multiplier per view. Weakly supported views use the median reliable scale.
+All surface samples still come from the predicted maps. A scalar cannot
+correct local shape errors or pose errors.
+
+Restart the live preview below once after updating the repository.
+It automatically discovers completed `moge3_direct*` meshes under
+`nht/meshes`. Select **MoGe-3 · Mesh** and use **Compare** to inspect the
+surface against an NHT mesh or the LiDAR-scaled variant in the same pose.
+The live viewer uses an existing NHT camera manifest and clay shading.
+The exported PLY retains vertex colors.
+
 ## Live GPU previews of saved models
 
 Run `git pull --ff-only` once from the experiment branch. Then start one
