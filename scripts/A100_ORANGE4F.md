@@ -247,6 +247,74 @@ Explore defaults to one output frame per registered camera. Orange4F has
 `recorded_gt_nht.mp4` shows the photographs and NHT renders side by side
 in filename order. All three files use the checkpoint printed at launch.
 
+## Live GPU previews of saved models
+
+Run `git pull --ff-only` once from the experiment branch. Then start one
+viewer in each terminal. Each process renders new camera poses on its
+selected GPU. It never trains, extracts meshes or writes to a run.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+python -u scripts/live_preview.py orange4f --gpu 0 --port 8110
+```
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+python -u scripts/live_preview.py orange_office --gpu 1 --port 8111
+```
+
+Open the complete URL printed in the terminal. The link contains a fresh
+access key for this process. Keep it private. The default listener binds
+to `0.0.0.0` and serves plain HTTP. Use `--public-host HOST` to override
+the printed address. For access over SSH, use `--bind 127.0.0.1` and forward
+the selected port. A single port carries controls and RGB frames.
+
+- Select a checkpoint in **A** and press **Compare** for a synchronized
+  second render. Drag the divider. **GT photo** returns to the corresponding
+  recorded camera. Moving away hides the photo.
+- Drag to look around, right-drag to pan, scroll to move or use WASD.
+  Q/E move down/up. Shift increases speed. R resets the pose.
+  The timeline visits every registered image and shows the NHT split.
+- The settings menu controls motion resolution, still resolution, lossless
+  PNG, speed and GPU release. **Follow latest saved updates** advances the
+  selected runs when new complete checkpoints appear. The viewer polls
+  every 10 seconds. It cannot display unsaved training steps.
+- Two models stay resident by default. With limited VRAM, use `--cache 1`
+  for a single model and GT. Close the server with Ctrl+C.
+
+### Existing baseline files
+
+The viewer reads the Continuous or Planar camera manifest and searches the
+scene directory under `/data/3dgs_outputs` for complete NHT or gsplat SH
+checkpoints and binary Graphdeco `point_cloud/iteration_*/point_cloud.ply`
+files. If the original images have moved, supply `--source /path/to/capture`.
+Use `python scripts/live_preview.py orange4f --list` to inspect detection and
+skipped runs without loading GPU tensors.
+
+For a model outside the scene directory, append `--gs /path/to/3dgs-run`
+or `--gut /path/to/3dgut-run`. A specific Gaussian PLY or compatible
+gsplat SH checkpoint can also be supplied. A PLY stores Gaussian parameters
+without the training rasterizer. Use `--gut` to explicitly identify a 3DGUT
+export. The viewer uses the gsplat implementation and shared intrinsics.
+External exposure tables and custom shaders are outside this preview.
+
+For Graphdeco runs the viewer matches camera names and estimates a similarity
+from `cameras.json`, checking positions and orientations before rendering.
+The camera moves into the model's coordinate frame so its SH basis stays
+unchanged. If metadata is absent, a known frame can be declared explicitly
+with `--gs-frame colmap` or `--gut-frame colmap` for the original raw world,
+or `nht` for the reference NHT normalization. Only use an override after
+confirming the coordinate frame. Unaligned conversions can look plausible
+while showing the wrong viewpoint.
+
+Completed 120k NHT mesh exports with matching reports appear as clay
+previews if present. They require the optional Warp and Open3D dependencies
+from the mesh instructions below.
+
 ## Train matched 3DGS and 3DGUT controls
 
 Use the existing `nht-a100` environment. From the experiment branch, run

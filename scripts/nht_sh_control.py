@@ -19,7 +19,7 @@ def render_sh(splats, coefficients, camtoworlds, Ks, width, height, settings, ma
         viewmats=torch.linalg.inv(camtoworlds.float()), Ks=Ks.float(), width=width, height=height,
         near_plane=settings["near_plane"], far_plane=settings["far_plane"],
         camera_model="pinhole", sh_degree=settings["active_degree"], render_mode="RGB",
-        tile_size=settings["tile_size"], packed=False, rasterize_mode="classic",
+        tile_size=settings["tile_size"], packed=False, rasterize_mode=settings.get("rasterize_mode", "classic"),
         with_ut=settings["with_ut"], with_eval3d=settings["with_eval3d"],
     )
     if masks is not None:
@@ -105,7 +105,22 @@ class SHControl:
         print(f"{self.method} CUDA forward/backward passed at SH degrees 0 and 3.", flush=True)
 
 
-class SHCheckpointRenderer:
+class SHRenderer:
+    """Evaluate dense real SH coefficients in the coordinate frame used at training."""
+
+    def __init__(self, splats, coeffs, settings, device="cuda"):
+        self.splats, self.coeffs = splats, coeffs
+        self.settings, self.device = settings, device
+
+    @torch.no_grad()
+    def render(self, pose, K, width, height):
+        c2w = torch.as_tensor(pose, dtype=torch.float32, device=self.device)[None]
+        intrinsics = torch.as_tensor(K, dtype=torch.float32, device=self.device)[None]
+        rgb, _, _ = render_sh(self.splats, self.coeffs, c2w, intrinsics, width, height, self.settings)
+        return rgb[0].clamp(0, 1).mul(255).to(torch.uint8).cpu().numpy()
+
+
+class SHCheckpointRenderer(SHRenderer):
     """Load an SH control checkpoint without a deferred shader or optimizer state."""
 
     @torch.no_grad()
@@ -123,10 +138,3 @@ class SHCheckpointRenderer:
         self.coeffs = torch.cat([raw[k].to(device) for k in ("sh0", "shN")], dim=1)
         if tuple(self.coeffs.shape) != (len(self.splats["means"]), (DEGREE + 1) ** 2, 3):
             raise ValueError(f"Invalid SH coefficient layout in {path}")
-
-    @torch.no_grad()
-    def render(self, pose, K, width, height):
-        c2w = torch.as_tensor(pose, dtype=torch.float32, device=self.device)[None]
-        intrinsics = torch.as_tensor(K, dtype=torch.float32, device=self.device)[None]
-        rgb, _, _ = render_sh(self.splats, self.coeffs, c2w, intrinsics, width, height, self.settings)
-        return rgb[0].clamp(0, 1).mul(255).to(torch.uint8).cpu().numpy()

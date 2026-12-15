@@ -75,13 +75,15 @@ def _registered_images(path):
     return sorted(rows, key=lambda r: r[0])
 
 
-def load_recorded_cameras(run_dir: Path) -> RecordedCameras:
+def load_recorded_cameras(run_dir: Path, *, source=None) -> RecordedCameras:
     """Use registered image poses and the run's saved similarity. Skip LiDAR and point tracks."""
     with (Path(run_dir) / "probe.json").open() as stream:
         probe = json.load(stream)
     scene = Path(probe["dataset_view"])
     if scene.resolve() != Path(probe["source_scene"]).resolve():
         raise ValueError("Trajectory export expects the full-resolution A100 dataset view")
+    if source is not None:
+        scene = Path(source).expanduser().resolve()
     lidar = probe.get("lidar") or {}
     transform = np.asarray(lidar.get("colmap_to_training"), dtype=np.float64)
     if transform.shape != (4, 4) or not np.isfinite(transform).all():
