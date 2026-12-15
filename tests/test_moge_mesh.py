@@ -17,6 +17,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import extract_moge_mesh as mesh
 from nht_moge_fusion import View, camera_rays, project_scan, refine, scale_estimate
+from nht_moge_hybrid import hybrid_depth
 from prepare_nht_plane_evidence import select_inputs
 
 
@@ -86,6 +87,56 @@ class FusionTest(unittest.TestCase):
         z[:8, :] = .8
         self.assertAlmostEqual(scale_estimate(view.z.numpy(), valid, z), 1.5, places=6)
 
+    def test_direct_scan_and_visibility_vetoes(self):
+        v = self.plane()
+        scan = torch.full_like(v.z, torch.inf)
+        scan[5:13, 8:17] = 1.3  # measured object entirely missed by the model
+        scan[9, 11] = 2.  # wall leaking through its sparse foreground
+        scan[22:26, 21:25] = 3.  # behind the multiview surface
+        scan[18, 43] = .8  # uncorroborated isolated hit
+        scan[21, 5] = float("nan")
+        z, stats = hybrid_depth(v, v.z, scan, .02, 10.)
+        self.assertAlmostEqual(z[7, 9], 1.3, places=6)
+        self.assertEqual(z[9, 11], 0.)
+        self.assertAlmostEqual(z[24, 24], 2., places=5)
+        self.assertEqual(z[18, 43], 0.)
+        self.assertTrue(np.isfinite(z).all())
+        self.assertEqual(stats["lidar_behind_foreground"], 17)
+        self.assertEqual(stats["lidar_anchors"] + stats["moge_fills"], stats["integrated"])
+        self.assertEqual(stats["integrated"], np.count_nonzero(z))
+        # With no learned evidence at all, a supported scan patch still integrates.
+        empty = self.plane(depth=0.)
+        z, stats = hybrid_depth(empty, empty.z, scan, .02, 10.)
+        self.assertEqual(stats["moge_fills"], 0)
+        self.assertEqual(stats["lidar_without_moge_support"], np.count_nonzero(z))
+        self.assertAlmostEqual(z[10, 12], 1.3, places=6)
+        self.assertEqual(z[9, 11], 0.)
+        self.assertEqual(z[0, 0], 0.)
+
+    def test_dense_fill_obeys_sloping_normals_and_keeps_measured_z(self):
+        v = self.plane(normal=(.4, 0., 1.))
+        rays = camera_rays(v.K, *v.z.shape, "cpu")
+        expected = 2. / (1 + .4 * rays[..., 0])
+        scan = torch.full_like(v.z, torch.inf)
+        scan[:, 30] = expected[:, 30]
+        # A locally flat prediction conflicts with the observed tilt.
+        z, stats = hybrid_depth(v, v.z, scan, .02, 10.)
+        np.testing.assert_array_equal(z[:, 30], scan[:, 30].numpy())
+        self.assertGreater(stats["fills_adjusted_over_1mm"], 0)
+        self.assertGreater(z[20, 29], z[20, 30])
+        self.assertLess(z[20, 31], z[20, 30])
+        self.assertLess(abs(z[20, 31] - expected[20, 31].item()),
+                        abs(2. - expected[20, 31].item()))
+        # A normal change alone should disconnect the two sides.
+        wall = self.plane()
+        wall.normal = wall.normal.clone()
+        wall.normal[:, 31:] = torch.tensor([.8, 0., -.6])
+        scan[:, 30] = 1.94
+        with_scan, _ = hybrid_depth(wall, wall.z, scan, .02, 10.)
+        without, _ = hybrid_depth(wall, wall.z, torch.zeros_like(scan), .02, 10.)
+        self.assertLess(with_scan[20, 29], 1.99)
+        np.testing.assert_allclose(with_scan[:, 31:], without[:, 31:], atol=1.e-6)
+
 
 class DirectMeshTest(unittest.TestCase):
     def setUp(self):
@@ -147,6 +198,51 @@ class DirectMeshTest(unittest.TestCase):
             for flag, value in {"--model": "synthetic", "--views": "0", "--output": str(self.cache),
                                 "--max-side": "96", "--num-tokens": "2500", "--backend": "moge3"}.items():
                 self.assertEqual(cmd[cmd.index(flag) + 1], value)
+
+    @unittest.skipUnless(importlib.util.find_spec("open3d"), "mesh extraction needs Open3D")
+    def test_hybrid_keeps_a_lidar_object_and_completes_a_scan_gap(self):
+        import open3d as o3d
+        self.maps(1.6)
+        self.args.fusion = "hybrid"
+        self.args.voxel_size = .02
+        # The MoGe prediction only contains a wall. The scanner sees a
+        # foreground panel too, but has no observations on part of the wall.
+        points = []
+        for y in range(72):
+            for x in range(96):
+                if not (33 < x < 56 and 12 < y < 65):
+                    points.append(self.origin + [(x + .5 - 47.) * 2 / 86, (y + .5 - 36.) * 2 / 86, 2.])
+                if 19 <= x < 39 and 19 <= y < 54:
+                    points.append(self.origin + [(x + .5 - 47.) * 1.3 / 86, (y + .5 - 36.) * 1.3 / 86, 1.3])
+        with (self.model / "points3D.bin").open("wb") as f:
+            f.write(struct.pack("<Q", len(points)))
+            for i, xyz in enumerate(points):
+                f.write(struct.pack("<Q3d3BdQ", i, *xyz, 0, 0, 0, 0., 0))
+        report = mesh.extract(self.args)
+        self.assertEqual(report["fusion"], "hybrid")
+        self.assertEqual(report["scale_mode"], "lidar")
+        self.assertAlmostEqual(report["lidar_calibration"]["median_scale"], 1.25, places=5)
+        self.assertGreater(report["pixels"]["lidar_anchors"], 1000)
+        self.assertGreater(report["pixels"]["moge_fills"], 1000)
+        self.assertGreater(report["lidar_first_hit_consistency"]["hit_fraction"], .8)
+        self.assertLess(report["lidar_first_hit_consistency"]["median_abs_z"], .01)
+        geom = o3d.io.read_triangle_mesh(str(self.output / "moge3_direct_hybrid/mesh.ply"))
+        x, y, z = (np.asarray(geom.vertices) - self.origin).T
+        self.assertGreater(np.sum(np.abs(z - 1.3) < .01), 100)
+        gap = (np.abs(x) < .08) & (np.abs(y) < .3)
+        self.assertGreater(np.sum(gap & (np.abs(z - 2.) < .01)), 50)
+        # Check that the projected scan still contributes where MoGe-3
+        # has no valid estimates or usable neighbors, even in every view.
+        self.maps(0.)
+        self.args.output = self.output / "moge3_direct_hybrid_missing"
+        scan_only = mesh.extract(self.args)
+        self.assertEqual(scan_only["lidar_calibration"]["directly_scaled"], 0)
+        self.assertEqual(scan_only["pixels"]["moge_fills"], 0)
+        self.assertEqual(scan_only["integrated_cameras"], 7)
+        self.assertGreater(scan_only["pixels"]["lidar_anchors"], 1000)
+        geom = o3d.io.read_triangle_mesh(str(self.args.output / "mesh.ply"))
+        x, y, z = (np.asarray(geom.vertices) - self.origin).T
+        self.assertFalse(((np.abs(x) < .08) & (np.abs(y) < .3) & (np.abs(z - 2.) < .01)).any())
 
     @unittest.skipUnless(importlib.util.find_spec("open3d"), "mesh extraction needs Open3D")
     def test_pure_and_lidar_scaled_mesh_share_world_and_keep_both_outputs(self):

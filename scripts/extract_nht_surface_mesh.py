@@ -200,10 +200,10 @@ def integrate(o3d, volume, color, depth, K, pose, max_depth):
     volume.integrate(rgbd, intrinsic, np.linalg.inv(pose))
 
 
-def new_volume(o3d, voxel_size):
+def new_volume(o3d, voxel_size, *, depth_sampling_stride=2):
     return o3d.pipelines.integration.ScalableTSDFVolume(
         voxel_length=voxel_size, sdf_trunc=4 * voxel_size,
-        color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8, depth_sampling_stride=2)
+        color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8, depth_sampling_stride=depth_sampling_stride)
 
 
 def lidar_test_rays(z, K, pose, max_depth, count, rng):

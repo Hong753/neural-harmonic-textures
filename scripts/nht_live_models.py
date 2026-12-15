@@ -231,6 +231,11 @@ class LiveScene:
                         or info.get("coordinate_frame") != "original COLMAP world"
                         or info.get("scale_mode") not in ("metric", "lidar", "manual")):
                     raise ValueError("Invalid MoGe-3 mesh report for this scene or coordinate frame")
+                # Legacy reports predate the fusion field. Scale calibration alone
+                # does not make LiDAR a source of geometry.
+                fusion = info.get("fusion", "moge")
+                if fusion not in ("moge", "hybrid") or (fusion == "hybrid" and info["scale_mode"] != "lidar"):
+                    raise ValueError("Invalid MoGe-3 fusion or scale mode")
                 source = Path(info["source_scene"])
                 if not source.is_absolute() or source.resolve() not in sources:
                     raise ValueError("MoGe-3 mesh belongs to a different capture")
@@ -238,9 +243,12 @@ class LiveScene:
                 notices.append(f"{self.relative(directory)} · {exc}")
                 continue
             seen.add((device, inode))
-            label = "MoGe-3 · Mesh"
-            if match[1]:
-                label += " · " + match[1].replace("_", " ")
+            label = "MoGe-3 + LiDAR · Mesh" if fusion == "hybrid" else "MoGe-3 · Mesh"
+            suffix = match[1] or ""
+            if fusion == "hybrid":
+                suffix = re.sub(r"^hybrid(?:_|$)", "", suffix)
+            if suffix:
+                label += " · " + suffix.replace("_", " ")
             # MeshRenderer transforms world vertices once. draw() keeps the normalized camera.
             yield Model(mesh, directory, "mesh", label, 0, self.transform, stamp, 6, {})
 

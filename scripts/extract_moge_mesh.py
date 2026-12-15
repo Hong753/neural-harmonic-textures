@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a colored TSDF mesh directly from the Orange training cameras and MoGe-3 maps."""
+"""Build a colored mesh from MoGe-3 maps with optional direct LiDAR surface constraints."""
 
 import argparse
 from collections import Counter
@@ -17,8 +17,9 @@ from PIL import Image
 import torch
 from tqdm import tqdm
 
-from extract_nht_surface_mesh import finish_mesh, integrate, new_volume
+from extract_nht_surface_mesh import finish_mesh, integrate, lidar_test_rays, new_volume
 from nht_moge_fusion import View, project_scan, refine, scale_estimate
+from nht_moge_hybrid import ANCHOR_EDGE_WEIGHT, DATA_WEIGHT, ITERATIONS, hybrid_depth
 from nht_moge_targets import _read_prediction
 from nht_surface_targets import _CameraNeighbors
 from nht_trajectory_dataset import _cameras, _registered_images
@@ -114,13 +115,14 @@ def read_maps(cam, export_side, max_side):
     return z, normal, valid, K
 
 
-def scales_from_lidar(source, work, cameras, inverse, export_side, args, device):
-    """Use only a scalar from each projected scan. Never substitute a measured depth."""
+def scales_from_lidar(source, work, cameras, inverse, export_side, args, device, *, hybrid=False):
+    """Compute view scales. Retain the original points for full-grid hybrid reprojection."""
     from nht_mesh_lidar import _read_xyz
     path = source / "sparse/0/points3D.bin"
     if not path.is_file():
         path = source / "sparse/points3D.bin"
-    print(f"Reading LiDAR for scale estimation only: {path}", flush=True)
+    purpose = "scale and direct geometry" if hybrid else "scale estimation only"
+    print(f"Reading LiDAR for {purpose}: {path}", flush=True)
     xyz = _read_xyz(path, work)
     points = torch.empty((len(xyz), 3), dtype=torch.float32, device=device)
     for start in range(0, len(xyz), 500_000):
@@ -133,14 +135,16 @@ def scales_from_lidar(source, work, cameras, inverse, export_side, args, device)
         scan = project_scan(points, cam["c2w"], K, depth.shape, args.max_depth)
         estimates[i] = scale_estimate(depth, valid, scan)
     usable = [s for s in estimates.values() if s is not None]
-    if not usable:
+    if not usable and not hybrid:
         raise ValueError("No reliable LiDAR scale. Check capture registration and units, or use --scale-mode metric.")
-    median = float(np.median(usable))
+    median = float(np.median(usable)) if usable else 1.
+    if not usable:
+        print("No reliable scale fits. Using MoGe-3 metric units with direct LiDAR anchors.", flush=True)
     scales = {i: s if s is not None else median for i, s in estimates.items()}
     summary = dict(point_count=len(points), directly_scaled=len(usable), fallback_views=len(scales) - len(usable),
-                   fallback="scene median of reliable scales", median_scale=median)
+                   fallback="scene median of reliable scales" if usable else "metric units", median_scale=median)
     print(f"LiDAR scales: {len(usable)}/{len(scales)} direct, scene median {median:.4g}", flush=True)
-    return scales, {i for i, s in estimates.items() if s is None}, summary
+    return scales, {i for i, s in estimates.items() if s is None}, summary, points if hybrid else None
 
 
 def add_frame(o3d, volume, cam, depth, K, far):
@@ -150,8 +154,11 @@ def add_frame(o3d, volume, cam, depth, K, far):
     integrate(o3d, volume, rgb, depth, K, cam["c2w"], far)
 
 
-def fuse(o3d, stage, cameras, inverse, scales, fallback, spec, args, device):
-    volume = new_volume(o3d, args.voxel_size)
+def fuse(o3d, stage, cameras, inverse, scales, fallback, spec, args, device, points=None):
+    hybrid = points is not None
+    # Allocate blocks for sparse measurements, even on odd rows/columns.
+    volume = new_volume(o3d, args.voxel_size, depth_sampling_stride=1 if hybrid else 2)
+    qc_samples, rng = [], np.random.default_rng(42)
     neighbors = _CameraNeighbors(cameras)
     totals = Counter()
     counts = Counter()
@@ -171,25 +178,37 @@ def fuse(o3d, stage, cameras, inverse, scales, fallback, spec, args, device):
     # A single CPU worker owns Open3D integration, with at most one frame in flight.
     with ThreadPoolExecutor(max_workers=1) as pool, (stage / "views.jsonl").open("w") as log:
         job = None
-        bar = tqdm(cameras.items(), desc="Checking normals and fusing MoGe-3", unit="view")
+        title = "Fusing LiDAR and MoGe-3" if hybrid else "Checking normals and fusing MoGe-3"
+        bar = tqdm(cameras.items(), desc=title, unit="view")
         for i, cam in bar:
             view = load(i)
             peers = neighbors.choose(cam, view.typical_z, args.neighbors) if view.typical_z > 0 else []
             row = dict(index=i, camera=cam["name"], scale=scales[i], scale_fallback=i in fallback, peers=peers)
             if len(peers) < args.min_support:
+                depth, stats = None, {}
                 status = "empty_map" if view.typical_z == 0 else "no_separated_neighbors"
             else:
                 depth, stats = refine(view, (load(j) for j in peers), args.voxel_size, min_support=args.min_support,
                                       relative=args.depth_tolerance, normal_degrees=args.normal_degrees)
-                row.update(stats)
-                totals.update(stats)
                 status = "no_confirmed_pixels"
-                if stats["integrated"]:
-                    if job is not None:
-                        job.result()
-                    job = pool.submit(add_frame, o3d, volume, cam, depth, view.K, args.max_depth)
-                    integrated += 1
-                    status = "integrated"
+            if hybrid:
+                # Reproject all native returns at the actual fusion resolution.
+                # Upsampling the scale-fit grid would replicate measurements.
+                scan = project_scan(points, view.pose, view.K, view.z.shape, args.max_depth)
+                qc_samples.append(lidar_test_rays(scan, view.K, view.pose, args.max_depth, 64, rng))
+                stats["moge_confirmed"] = stats.pop("integrated", 0)
+                depth, hybrid_stats = hybrid_depth(
+                    view, depth if depth is not None else torch.zeros_like(view.z), scan,
+                    args.voxel_size, args.max_depth, normal_degrees=args.normal_degrees)
+                stats.update(hybrid_stats)
+            row.update(stats)
+            totals.update(stats)
+            if stats.get("integrated", 0):
+                if job is not None:
+                    job.result()
+                job = pool.submit(add_frame, o3d, volume, cam, depth, view.K, args.max_depth)
+                integrated += 1
+                status = "integrated"
             counts[status] += 1
             row["status"] = status
             log.write(json.dumps(row) + "\n")
@@ -199,9 +218,13 @@ def fuse(o3d, stage, cameras, inverse, scales, fallback, spec, args, device):
     load.cache_clear()
     if not integrated:
         raise ValueError(f"No supported depth maps ({dict(counts)}). Check scale, baseline and camera conventions.")
+    if hybrid and not totals["lidar_anchors"]:
+        raise ValueError("No usable LiDAR anchors. Check the points3D registration, units and depth limit.")
     print(f"Extracting triangles from {integrated:,}/{len(cameras):,} training views…", flush=True)
-    mesh = finish_mesh(o3d, volume, inverse, stage, args.min_component_area, voxel_size=args.voxel_size)
-    mesh.pop("lidar_first_hit_consistency", None)
+    mesh = finish_mesh(o3d, volume, inverse, stage, args.min_component_area, voxel_size=args.voxel_size,
+                       qc_samples=qc_samples)
+    if not hybrid:
+        mesh.pop("lidar_first_hit_consistency", None)
     return dict(integrated_cameras=integrated, camera_status=dict(counts), pixels=dict(totals), **mesh)
 
 
@@ -213,7 +236,9 @@ def extract(args):
     except ImportError as exc:
         raise RuntimeError("Install Open3D with python -m pip install open3d-cpu==0.19.0") from exc
     parent = args.root.expanduser().resolve() / args.scene
-    suffix = "_lidar" if args.scale_mode == "lidar" else ""
+    hybrid = getattr(args, "fusion", "moge") == "hybrid"
+    scale_mode = "lidar" if hybrid else args.scale_mode
+    suffix = "_hybrid" if hybrid else ("_lidar" if scale_mode == "lidar" else "")
     output = (args.output or parent / "nht/meshes" / ("moge3_direct" + suffix)).expanduser().absolute()
     if output.exists():
         raise FileExistsError(f"Preserving existing result {output}. Choose another --output for a new version.")
@@ -224,22 +249,24 @@ def extract(args):
     source, cache, spec = input_paths(args, parent)
     cameras, inverse, registered = read_cameras(source, cache, spec)
     print(f"{args.scene} | {len(cameras):,} train, {registered - len(cameras):,} held out | "
-          f"scale={args.scale_mode} | {args.voxel_size:g} voxel | {output}", flush=True)
+          f"scale={scale_mode} | direct LiDAR={hybrid} | {args.voxel_size:g} voxel | {output}", flush=True)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".moge-mesh-") as tmp:
         stage = Path(tmp) / "result"
         stage.mkdir()
-        if args.scale_mode == "lidar":
-            scales, fallback, calibration = scales_from_lidar(source, tmp, cameras, inverse, spec["max_side"], args, device)
+        if scale_mode == "lidar":
+            scales, fallback, calibration, points = scales_from_lidar(
+                source, tmp, cameras, inverse, spec["max_side"], args, device, hybrid=hybrid)
         else:
-            scales, fallback, calibration = {i: 1. for i in cameras}, set(), None
+            scales, fallback, calibration, points = {i: 1. for i in cameras}, set(), None, None
         signature = hashlib.sha256()
         for cam in cameras.values():
             signature.update(cam["name"].encode())
             signature.update((inverse @ cam["c2w"]).astype("<f8").tobytes())
-        stats = fuse(o3d, stage, cameras, inverse, scales, fallback, spec, args, device)
+        stats = fuse(o3d, stage, cameras, inverse, scales, fallback, spec, args, device, points)
         report = dict(method="moge3_direct", scene=args.scene, source_scene=str(source),
-                      coordinate_frame="original COLMAP world", scale_mode=args.scale_mode,
+                      coordinate_frame="original COLMAP world", scale_mode=scale_mode,
+                      fusion="hybrid" if hybrid else "moge",
                       lidar_calibration=calibration, cache=str(cache), model=spec["model"],
                       inputs_sha256=spec["inputs_sha256"], train_poses_sha256=signature.hexdigest(),
                       training_cameras=len(cameras), held_out_cameras=registered - len(cameras),
@@ -252,10 +279,25 @@ def extract(args):
                                    normal_degrees=args.normal_degrees, min_incidence_cos=.12,
                                    rule="agreements exceed contradictions, closer occluders abstain"),
                       **stats)
+        if hybrid:
+            report["geometry"] = "Projected LiDAR anchors and multiview MoGe-3 depth with normal integration"
+            report["completion"] = dict(solver="screened log-depth Jacobi", iterations=ITERATIONS,
+                                        anchor_edge_weight=ANCHOR_EDGE_WEIGHT,
+                                        data_weight=DATA_WEIGHT, lidar_constraint="fixed per camera before TSDF",
+                                        scan_support="two neighbors in 5x5 or agreement with verified depth",
+                                        qc_rays_per_view=64, depth_sampling_stride=1)
         (stage / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
         stage.rename(output)
     print(f"Mesh: {output / 'mesh.ply'} | {stats['triangles']:,} triangles | "
           f"{stats['integrated_cameras']:,}/{len(cameras):,} views integrated", flush=True)
+    if hybrid:
+        pixels, qc = stats["pixels"], stats["lidar_first_hit_consistency"]
+        print(f"Pixel observations: {pixels['lidar_anchors']:,} LiDAR anchors + {pixels['moge_fills']:,} MoGe fills")
+        if qc["mesh_hits"]:
+            print(f"Training scan check: {qc['hit_fraction']:.1%} hit, median |Z error| "
+                  f"{100 * qc['median_abs_z']:.2f} cm, P90 {100 * qc['p90_abs_z']:.2f} cm")
+        else:
+            print("Warning: no mesh hits on the sampled training scan rays.")
     return report
 
 
@@ -271,7 +313,9 @@ def main():
     devices = parser.add_mutually_exclusive_group()
     devices.add_argument("--gpu", type=int, default=0)
     devices.add_argument("--cpu", action="store_true")
-    parser.add_argument("--scale-mode", choices=("metric", "lidar"), default="metric")
+    parser.add_argument("--fusion", choices=("moge", "hybrid"), default="moge",
+                        help="hybrid uses points3D.bin for both scale calibration and measured surface depths")
+    parser.add_argument("--scale-mode", choices=("metric", "lidar"), help="MoGe-only mode defaults to metric")
     parser.add_argument("--voxel-size", type=float, default=.02)
     parser.add_argument("--max-depth", type=float, default=20.)
     parser.add_argument("--max-side", type=int, default=1024)
@@ -281,6 +325,9 @@ def main():
     parser.add_argument("--normal-degrees", type=float, default=30.)
     parser.add_argument("--depth-tolerance", type=float, default=.05)
     args = parser.parse_args()
+    if args.fusion == "hybrid" and args.scale_mode == "metric":
+        parser.error("--fusion hybrid includes LiDAR calibration. Omit --scale-mode metric.")
+    args.scale_mode = args.scale_mode or ("lidar" if args.fusion == "hybrid" else "metric")
     if (args.gpu < 0 or not 1 <= args.min_support <= args.neighbors <= 32 or args.max_side < 3
             or not np.isfinite([args.voxel_size, args.max_depth, args.min_component_area]).all()
             or not 0 < args.voxel_size < args.max_depth / 4 or args.min_component_area < 0

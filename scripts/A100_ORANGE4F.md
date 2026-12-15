@@ -324,6 +324,73 @@ surface against an NHT mesh or the LiDAR-scaled variant in the same pose.
 The live viewer uses an existing NHT camera manifest and clay shading.
 The exported PLY retains vertex colors.
 
+## Joint LiDAR and MoGe-3 reconstruction
+
+Use `--fusion hybrid` to include measured surfaces from the native
+`sparse/0/points3D.bin` LiDAR cloud. This assumes a metric scan registered to
+the training images. It does not require a PLY, plane masks or a trained run.
+Use the Open3D setup above and run these commands in separate terminals
+after pulling the experiment branch.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+python -u scripts/extract_moge_mesh.py orange4f --gpu 0 --fusion hybrid --prepare-missing
+```
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+python -u scripts/extract_moge_mesh.py orange_office --gpu 1 --fusion hybrid --prepare-missing
+```
+
+All three modes preserve separate results inside `/data/3dgs_outputs/<scene>/nht/meshes/`.
+
+| Option | Role of LiDAR | Directory |
+| --- | --- | --- |
+| Default | None | `moge3_direct/` |
+| `--scale-mode lidar` | Per-view depth scale | `moge3_direct_lidar/` |
+| `--fusion hybrid` | Depth scale and measured surface positions | `moge3_direct_hybrid/` |
+
+The hybrid procedure works in the original COLMAP frame.
+
+1. Estimate a robust depth multiplier per view from the nearest projected
+   returns. Use the median reliable scale when coverage is weak. If no
+   camera has a reliable fit, keep the model's metric depths and print a warning.
+2. Project all native points again at the fusion resolution. Keep the
+   nearest positive camera-Z in each pixel. Accept a return supported by two
+   neighboring measurements on its layer or by multiview-confirmed depth.
+   Reject likely background leaks through a closer object. The aggregated
+   scan cannot provide exact visibility from every RGB camera.
+3. Hold trusted scan depths fixed in each image. Use multiview-confirmed
+   MoGe-3 estimates at the remaining supported pixels. Leave unsupported
+   gaps empty. A camera with no MoGe-3 support can still contribute LiDAR.
+4. Refine inferred depths with 32 Jacobi iterations on log camera-Z. A
+   tangent plane with normal `n` implies `Zq / Zp = (n · rp) / (n · rq)`
+   for adjacent camera rays with unit Z. Average the two predicted
+   log-ratios. Penalize departures from that slope and from the verified
+   depth, giving tangent constraints adjacent to measurements extra weight.
+   Disconnect edges at incompatible surface normals or depth jumps.
+5. Integrate a single completed depth map and its registered photograph
+   per training camera with Open3D TSDF. Extract a colored mesh with
+   marching cubes. TSDF averaging and voxel resolution still affect the
+   final vertex positions.
+
+Open `mesh.ply` or restart the live preview after updating and select
+**MoGe-3 + LiDAR · Mesh**. For a stricter check, use the same viewpoint
+in **Compare** with **MoGe-3 · Mesh · lidar**. Thin edges, tabletops and
+surface gaps are useful places to inspect.
+
+`views.jsonl` and `report.json` count integrated LiDAR observations and
+MoGe-3 fills. The same point can contribute to several cameras. The
+`lidar_first_hit_consistency` section compares the mesh against up to 64
+sampled projected scan rays per training camera, including the fraction
+with a mesh hit and median and P90 absolute Z error in metres on hits.
+These are training-scan consistency checks. Independent accuracy evaluation
+would require separate measurements.
+
 ## Live GPU previews of saved models
 
 Run `git pull --ff-only` once from the experiment branch. Then start one

@@ -118,6 +118,24 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual([m["name"] for m in data["models"]], ["NHT", "NHT + Planes", "MoGe-3 · Mesh"])
         self.assertEqual(len(data["notices"]), 6)
 
+    def test_hybrid_mesh_uses_report_and_shares_pose_with_scale_only_mesh(self):
+        self.moge_mesh(fusion="moge")
+        self.moge_mesh("_lidar", scale_mode="lidar")
+        hybrid = self.moge_mesh("_hybrid", scale_mode="lidar", fusion="hybrid")
+        self.moge_mesh("_hybrid_fine", scale_mode="lidar", fusion="hybrid")
+        self.moge_mesh("_hybrid_legacy", scale_mode="lidar")
+        self.moge_mesh("_wrong_scale", scale_mode="metric", fusion="hybrid")
+        self.moge_mesh("_unknown", scale_mode="lidar", fusion="other")
+        data = self.view.catalog()
+        meshes = {m["name"]: self.view.models[m["id"]] for m in data["models"] if m["kind"] == "mesh"}
+        self.assertEqual(set(meshes), {"MoGe-3 · Mesh", "MoGe-3 · Mesh · lidar", "MoGe-3 · Mesh · hybrid legacy",
+                                       "MoGe-3 + LiDAR · Mesh", "MoGe-3 + LiDAR · Mesh · fine"})
+        fused = meshes["MoGe-3 + LiDAR · Mesh"]
+        self.assertEqual(fused.path, hybrid / "mesh.ply")
+        np.testing.assert_allclose(fused.transform, meshes["MoGe-3 · Mesh · lidar"].transform)
+        self.assertEqual(len(data["notices"]), 2)
+        self.assertTrue(all("fusion" in note for note in data["notices"]))
+
     def test_render_identical_pose_and_gt_restriction(self):
         ids = [m["id"] for m in self.view.catalog()["models"]]
         req = dict(ids=ids, index=1, yaw=.1, pitch=-.2, offset=[1., 0., 0.], width=128, lossless=True)
