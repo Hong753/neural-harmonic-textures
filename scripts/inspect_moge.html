@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MoGe-3 · Depth inspector</title>
+<style>
+:root{color-scheme:dark;--ink:#eef4f7;--mute:#9faebc;--line:#2b3846;--a:#84edca;--base:#0c1117;--panel:#141d27}
+*{box-sizing:border-box}body{margin:0;background:var(--base);color:var(--ink);font:14px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{margin:auto;width:min(97%,1920px);padding:16px 0}
+header,nav,.tools,.row,.legend,figcaption{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
+header,nav{margin-bottom:12px}header{gap:14px}
+h1{font-size:19px;margin:0;letter-spacing:-.5px}h1:before{content:"◩";color:var(--a);margin-right:9px}
+small,.mute,details{font-size:12px;color:var(--mute)}
+button,input,select{font:inherit;accent-color:var(--a);border-radius:6px;border:1px solid var(--line);color:inherit;background:#1c2834;padding:6px 10px;min-width:0}
+input[type=number]{width:84px}button,select,input[type=range],summary{cursor:pointer}
+button:hover:not(:disabled),button.on{border-color:var(--a);color:var(--a)}button:disabled{opacity:.45}
+#track{flex:1;min-width:100px;padding:0}#name{font-family:monospace;max-width:220px}
+#status{color:var(--a)}#status.error{color:#ff9984}
+#scene{padding:3px 9px;border-radius:4px;background:#1d3d39;color:#9de9d0}
+#numbers{display:grid;grid-template-columns:repeat(6,1fr);background:var(--panel);border:1px solid var(--line);border-radius:8px;margin-bottom:12px}
+#numbers div{padding:8px 12px}#numbers b{display:block;font-size:19px;font-weight:570}
+#views{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+figure{position:relative;margin:0;background:var(--panel);border:1px solid var(--line);overflow:hidden;border-radius:8px}
+figcaption{justify-content:space-between;padding:6px 10px;font-weight:550;font-size:13px}
+figcaption button{padding:1px 8px;font-size:12px;background:none;color:var(--mute)}
+canvas{display:block;width:100%;height:auto;max-height:37vh;object-fit:contain;touch-action:none;cursor:crosshair;background:#080b10}
+#views.solo{display:block}#views.solo figure:not(.chosen){display:none}#views.solo canvas{max-height:70vh}
+.legend{font-size:11px;color:var(--mute);padding:7px 10px;min-height:30px}
+i{display:inline-block;width:72px;height:6px;border-radius:3px}
+.depth{background:linear-gradient(90deg,#312560,#2563bc,#119f9b,#96d672,#fff498)}
+.delta{background:linear-gradient(90deg,#2894ff,#edf3ed,#f15830)}
+.tools{margin-left:auto}#probe{position:sticky;bottom:0;z-index:2;margin:8px 0 0;padding:6px 0;background:var(--base);color:var(--a);font-family:monospace;font-size:13px}
+details{margin-top:8px;max-width:1250px}summary{color:var(--ink)}
+@media(max-width:980px){#views{grid-template-columns:repeat(2,minmax(0,1fr))}#numbers{grid-template-columns:repeat(3,1fr)}.tools{margin-left:0}}
+@media(max-width:610px){#views{display:block}figure{margin-bottom:10px}#numbers div{padding:5px}#numbers b{font-size:16px}#track{flex-basis:95%}canvas{max-height:none}}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<header><h1>MoGe-3 · Depth inspector</h1><span id="scene" hidden></span><small id="model">Single-image predictions</small><span id="status">Connecting…</span>
+<div id="tools" class="tools" hidden>
+<button id="raw" class="on">Raw</button><button id="adjusted" disabled>LiDAR scale</button>
+<label>Depth <select id="far"><option>3</option><option>5</option><option selected>10</option><option>20</option><option>40</option></select> m</label>
+<label>Error ±<select id="limit"><option>5</option><option>10</option><option selected>20</option><option>50</option><option>100</option></select> cm</label>
+<button id="reset">Reset zoom</button></div>
+</header>
+<section id="app" hidden>
+<nav>
+<button id="prev" aria-label="Previous view">←</button><button id="next" aria-label="Next view">→</button>
+<label>View <input id="number" type="number" min="1"></label><span id="count"></span><small id="progress"></small>
+<input id="track" type="range" min="1" step="1" aria-label="Training view">
+<input id="name" list="files" aria-label="Find camera by filename" placeholder="Find filename"><datalist id="files"></datalist>
+<button id="random">Random</button>
+</nav>
+<div id="numbers"></div>
+<div id="views"></div>
+<div id="probe">Hover over any map to sample all maps.</div>
+<div class="mute">Scroll to zoom · Drag to pan all views · Double-click to expand · ← / → change camera · R resets zoom</div>
+<details><summary>How to read the diagnostics</summary>
+<p><span id="inference">Each prediction was inferred from one registered photograph.</span> The timeline includes available training views only. Maps retain the prediction grid before mesh edge rejection, fusion or plane fitting. Black means no valid sample. The distance and error menus adjust color ranges only.</p>
+<p id="scanHelp"></p>
+<p>Errors are MoGe-3 camera Z minus projected LiDAR Z at overlapping pixels. Blue indicates a nearer prediction and orange a farther one. Median and P90 report absolute errors. Projection through sparse foreground can expose occluded background. These checks use the same scan as the optional fit.</p>
+<p id="fitHelp">LiDAR scale applies one robust multiplier from the current view’s unfiltered pixels. An unavailable fit disables this option. Mesh extraction estimates its scale separately on an edge-filtered, reduced grid.</p>
+<p>Support checks available nearby training cameras. Green requires agreement in depth (5% or 3 cm tolerance), tangent depth and normal direction (within 30°), with more agreeing than contradicting views. Gray includes occlusions, low overlap, grazing angles and disagreements. This diagnostic always uses <span id="supportType">raw maps</span>.</p>
+<p id="joint" hidden></p><p id="peers"></p>
+</details>
+</section></main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), set=(id,t)=>$(id).textContent=t;
+const token=new URLSearchParams(location.hash.slice(1)).get('key')||'';
+const percent=x=>x==null?'—':(x*100).toFixed(1)+'%', cm=x=>x==null?'—':(x*100).toFixed(1)+' cm';
+function status(message,error=false){set('status',message);$('status').className=error?'error':''}
+async function api(path,params){
+ const headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
+ const res=await fetch('/'+path,{headers,method:params?'POST':'GET',body:params?JSON.stringify(params):undefined});
+ const data=await res.json();if(data.error||!res.ok)throw Error(data.error||res.statusText);return data
+}
+function bytes(base){
+ if(Uint8Array.fromBase64)return Uint8Array.fromBase64(base);
+ const binary=atob(base),data=new Uint8Array(binary.length);
+ for(let i=0;i<data.length;i++)data[i]=binary.charCodeAt(i);
+ return data
+}
+let cat,f,idx=0,busy=false,scaled=false,zoom=1,cx=.5,cy=.5,drag=null,point=null,world=false;
+const maps=['Photograph','MoGe-3 depth','Camera normals','Projected LiDAR','Depth error','Cross-view support'];
+const panes=maps.map((label,i)=>{
+ const fig=document.createElement('figure');
+ fig.innerHTML='<figcaption><span></span><button>Expand</button></figcaption><canvas></canvas><div class="legend"></div>';
+ $('views').append(fig);
+ const canvas=fig.querySelector('canvas'),buffer=document.createElement('canvas'),b=fig.querySelector('button');
+ b.onclick=canvas.ondblclick=()=>{const on=fig.classList.toggle('chosen');$('views').classList.toggle('solo',on);b.textContent=on?'Grid':'Expand'};
+ return {fig,canvas,buffer,title:fig.querySelector('span'),legend:fig.querySelector('.legend')}
+});
+function palette(colors){
+ const lut=new Uint8ClampedArray(256*4);
+ for(let i=0;i<256;i++){
+  const val=i*(colors.length-1)/255,k=Math.min(colors.length-2,Math.floor(val));
+  for(let c=0;c<3;c++)lut[i*4+c]=colors[k][c]+(colors[k+1][c]-colors[k][c])*(val-k);
+  lut[i*4+3]=255;
+ }
+ return new Uint32Array(lut.buffer)
+}
+const depth=palette([[49,37,96],[37,99,188],[17,159,155],[150,214,114],[255,244,152]]);
+const residual=palette([[40,148,255],[237,243,237],[241,88,48]]);
+function factor(){return scaled?f.stats.scale:1}
+function paint(){
+ if(!f)return;
+ const s=f.stats,stats=scaled?s.adjusted:s.raw,r=factor(),far=Number($('far').value),lim=Number($('limit').value);
+ const dl='0 m <i class="depth"></i> '+far+' m+';
+ const legends=[f.w+' × '+f.h+' · training image',dl,'Camera XYZ → RGB',cat.lidar?dl:'No scan loaded',
+ s.overlap?'Nearer <i class="delta"></i> Farther · ±'+lim+' cm':'No overlapping returns',
+ f.peers.length?'Green · supported &nbsp; Gray · unconfirmed':'No neighbor check'];
+ $('raw').classList.toggle('on',!scaled);$('adjusted').classList.toggle('on',scaled);
+ $('adjusted').disabled=!s.scale;$('adjusted').textContent=s.scale?(world?'Per-view ×':'LiDAR ×')+s.scale.toFixed(3):'Scale unavailable';
+ $('numbers').replaceChildren();
+ for(const [title,val] of [['Valid prediction',percent(s.valid/(f.w*f.h))],['LiDAR overlap',percent(s.overlap/(f.w*f.h))],['Median |ΔZ|',cm(stats?.median)],['P90 |ΔZ|',cm(stats?.p90)],['Within 5 cm',percent(stats?.within5)],[world?'Group support':'Raw support',percent(s.valid&&s.confirmed!=null?s.confirmed/s.valid:null)]]){
+  const d=document.createElement('div');d.innerHTML='<small>'+title+'</small><b>'+val+'</b>';$('numbers').append(d)
+ }
+ $('joint').hidden=!f.joint;
+ if(f.joint){
+  const g=f.joint;
+  set('joint','Joint inference · '+g.names.join(', ')+'. Group multiplier ×'+g.scale.toPrecision(5)+' estimated from '+(g.strict||g.fallback)+(g.strict?' strict':' fallback')+' camera fits.');
+ }
+ set('peers','Diagnostic neighbors · '+(f.peers.join(', ')||'None'));
+ panes.forEach(({canvas,buffer,title,legend},j)=>{
+  const mode=world?(scaled?'per-view fit':'group-aligned'):(scaled?'scaled':'raw');
+  title.textContent=maps[j]+(j===1||j===4?' · '+mode:'');
+  legend.innerHTML=legends[j];
+  canvas.width=buffer.width=f.w;canvas.height=buffer.height=f.h;
+  const ctx=buffer.getContext('2d');
+  if(j===0){ctx.drawImage(f.image,0,0);return}
+  const data=ctx.createImageData(f.w,f.h),pixels=new Uint32Array(data.data.buffer);
+  for(let k=0;k<pixels.length;k++){
+   const z=f.z[k]*r,l=f.lidar?.[k]||0,p=k*4;
+   if(j===1||j===3){
+    const v=j===1?z:l;if(v)pixels[k]=depth[Math.min(255,Math.round(v*255/far))]
+   }else if(j===2&&z){
+    data.data[p]=f.n[p];data.data[p+1]=f.n[p+1];data.data[p+2]=f.n[p+2];data.data[p+3]=255
+   }else if(j===4&&z&&l)pixels[k]=residual[Math.max(0,Math.min(255,Math.round(127.5*(1+(z-l)*100/lim))))];
+   else if(j===5&&z&&f.peers.length)pixels[k]=f.n[p+3]?0xffa6db40:0xff52433a;
+  }
+  ctx.putImageData(data,0,0)
+ });
+ draw()
+}
+function draw(){
+ if(!f)return;
+ const half=.5/zoom;
+ cx=Math.max(half,Math.min(1-half,cx));cy=Math.max(half,Math.min(1-half,cy));
+ for(const {canvas,buffer} of panes){
+  const c=canvas.getContext('2d'),w=f.w,h=f.h;
+  c.clearRect(0,0,w,h);c.imageSmoothingEnabled=zoom<2;c.drawImage(buffer,(cx-half)*w,(cy-half)*h,w/zoom,h/zoom,0,0,w,h);
+  if(point){
+   const x=point.x*w,y=point.y*h;
+   c.beginPath();c.moveTo(x-18,y);c.lineTo(x+18,y);c.moveTo(x,y-18);c.lineTo(x,y+18);c.strokeStyle='#000';c.lineWidth=4;c.stroke();c.strokeStyle='#fff';c.lineWidth=2;c.stroke()
+  }
+ }
+ if(!point){set('probe','Hover over any map to sample all maps.');return}
+ const x=Math.floor((cx+(point.x-.5)/zoom)*f.w),y=Math.floor((cy+(point.y-.5)/zoom)*f.h);
+ if(x<0||x>=f.w||y<0||y>=f.h)return;
+ const k=x+y*f.w,z=f.z[k]*factor(),l=f.lidar?.[k],n=Array.from(f.n.slice(4*k,4*k+3),a=>(a/127.5-1).toFixed(2));
+ const m=v=>v?v.toFixed(3)+' m':'—';
+ set('probe','('+x+', '+y+')  ·  '+(world?'WorldMirror':'MoGe')+' '+m(z)+'  ·  LiDAR '+m(l)+'  ·  ΔZ '+(l&&z?cm(z-l):'—')+'  ·  Normal '+(z?n.join(', '):'—')+'  ·  Zoom '+zoom.toFixed(1)+'×')
+}
+for(const {canvas} of panes){
+ function pos(e){
+  const box=canvas.getBoundingClientRect(),s=Math.min(box.width/f.w,box.height/f.h);
+  return {x:.5+(e.clientX-box.left-box.width/2)/(s*f.w),y:.5+(e.clientY-box.top-box.height/2)/(s*f.h)}
+ }
+ canvas.onpointerdown=e=>{if(f){drag=pos(e);canvas.setPointerCapture(e.pointerId)}};
+ canvas.onpointermove=e=>{
+  if(!f)return;point=pos(e);
+  if(drag){cx+=(drag.x-point.x)/zoom;cy+=(drag.y-point.y)/zoom;drag=point}
+  if(point.x<0||point.y<0||point.x>=1||point.y>=1)point=null;draw()
+ };
+ canvas.onpointerup=canvas.onpointercancel=()=>drag=null;
+ canvas.onpointerleave=()=>{point=null;draw()};
+ canvas.onwheel=e=>{
+  if(!f)return;point=pos(e);
+  if(point.x<0||point.y<0||point.x>=1||point.y>=1){point=null;return}
+  e.preventDefault();
+  const next=Math.min(16,Math.max(1,zoom*Math.exp(-e.deltaY*.002)));
+  cx+=(point.x-.5)*(1/zoom-1/next);cy+=(point.y-.5)*(1/zoom-1/next);zoom=next;draw()
+ }
+}
+async function go(i){
+ if(!cat?.names?.length)return;
+ idx=Math.max(0,Math.min(cat.names.length-1,i));
+ $('number').value=$('track').value=idx+1;
+ if(busy)return;
+ busy=true;const wanted=idx;
+ try{
+  status('Loading '+cat.names[wanted]+'…');
+  const data=await api('frame',{index:cat.available[wanted]});
+  if(wanted!==idx)return;
+  const image=new Image();image.src='data:image/jpeg;base64,'+data.rgb;await image.decode();
+  const {depth,scan,normal,rgb,...meta}=data;
+  f={...meta,image,z:new Float32Array(bytes(depth).buffer),lidar:scan?new Float32Array(bytes(scan).buffer):null,n:bytes(normal)};
+  scaled=scaled&&!!f.stats.scale;point=null;$('name').value=f.name;
+  status(f.name);paint()
+ }catch(e){status(e.message,true)}
+ finally{busy=false;if(wanted!==idx)go(idx)}
+}
+$('prev').onclick=()=>go(idx-1);$('next').onclick=()=>go(idx+1);
+$('random').onclick=()=>go(Math.floor(Math.random()*cat.names.length));
+$('number').onchange=e=>go(Math.round(Number(e.target.value))-1);
+$('track').oninput=e=>{$('number').value=e.target.value};
+$('track').onchange=e=>go(Number(e.target.value)-1);
+$('name').onchange=e=>{const k=cat.names.indexOf(e.target.value);if(k>=0)go(k);else status('Choose a registered training filename.',true)};
+$('reset').onclick=()=>{zoom=1;cx=cy=.5;draw()};
+$('raw').onclick=()=>{scaled=false;paint()};$('adjusted').onclick=()=>{scaled=true;paint()};
+$('far').onchange=$('limit').onchange=paint;
+document.onkeydown=e=>{
+ if(/INPUT|SELECT/.test(e.target.tagName))return;
+ if(e.key==='ArrowLeft')go(idx-1);if(e.key==='ArrowRight')go(idx+1);
+ if(e.key.toLowerCase()==='r')$('reset').click();
+ if(e.key==='Escape')document.querySelector('figure.chosen button')?.click()
+};
+async function updateCatalog(){
+ try{
+  const next=await api('catalog');
+  if(next.loading){status(next.loading);setTimeout(updateCatalog,1800);return}
+  if(next.follow||busy)setTimeout(updateCatalog,5000);
+  if(busy)return;
+  const changed=!cat||cat.names.length!==next.names.length||cat.available.some((key,i)=>key!==next.available[i]);
+  const previous=cat?.available?.[idx];
+  cat=next;world=cat.backend==='worldmirror';
+  set('progress',cat.follow?'Live · '+cat.names.length.toLocaleString()+' of '+cat.total.toLocaleString()+' ready':'');
+  if(!changed)return;
+  idx=Math.max(0,cat.available.indexOf(previous));
+  $('scene').hidden=false;set('scene',cat.scene);$('app').hidden=false;$('tools').hidden=false;
+  set('model',cat.model+(world?' · joint groups of '+cat.group_size:' · single image'));
+  if(world){
+   set('raw','Group-aligned');
+   set('inference','WorldMirror predicts multiple training images jointly. Its internal depth has arbitrary scale. The saved camera-Z maps already use a shared LiDAR scale per group.');
+   set('fitHelp','Group-aligned shows the exported metric depths. Per-view applies another multiplier fitted to this image’s projected scan as a diagnostic. It only changes the displayed depth and residuals. A weak fit disables it.');
+   set('supportType','saved group-aligned maps, including any available neighbors from other groups');
+   maps[1]='WorldMirror depth'
+  }
+  $('number').max=$('track').max=cat.names.length;set('count','/ '+cat.names.length.toLocaleString());
+  $('number').value=$('track').value=idx+1;
+  set('scanHelp','LiDAR shows the nearest projected return per pixel up to '+cat.max_depth+' m. Overlap is the fraction of all pixels with both depth measurements.');
+  const options=document.createDocumentFragment();
+  for(const name of cat.names){const op=document.createElement('option');op.value=name;options.append(op)}
+  $('files').replaceChildren(options);
+  if(!f||f.index!==cat.available[idx]||f.peers.length<cat.neighbors)go(idx)
+ }catch(e){status(e.message,true)}
+}
+updateCatalog();
+</script>
+</body></html>

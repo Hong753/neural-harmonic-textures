@@ -244,7 +244,7 @@ def lidar_mesh_agreement(o3d, mesh, samples, voxel_size):
     return result
 
 
-def finish_mesh(o3d, volume, inverse, directory, min_area, *, qc_samples=(), voxel_size=.02):
+def finish_mesh(o3d, volume, inverse, directory, min_area, *, qc_samples=(), voxel_size=.02, simplify_options=None):
     mesh = volume.extract_triangle_mesh()
     if not len(mesh.triangles):
         raise ValueError("TSDF produced no triangles. Inspect depth agreement, voxel size and camera coverage.")
@@ -256,13 +256,18 @@ def finish_mesh(o3d, volume, inverse, directory, min_area, *, qc_samples=(), vox
     mesh.remove_unreferenced_vertices()
     if not len(mesh.triangles):
         raise ValueError("All mesh components fell below the requested minimum area.")
+    extra = {}
+    if simplify_options is not None:
+        from nht_mesh_simplify import simplify
+        print(f"Simplifying {len(mesh.triangles):,} triangles, protecting edges and seams…", flush=True)
+        mesh, extra["simplification"] = simplify(mesh, **simplify_options)
     qc = lidar_mesh_agreement(o3d, mesh, qc_samples, voxel_size)
     mesh.transform(inverse)
     mesh.compute_vertex_normals()
     if not o3d.io.write_triangle_mesh(str(directory / "mesh.ply"), mesh, write_vertex_colors=True):
         raise OSError("Open3D failed to write the colored mesh")
     return {"vertices": len(mesh.vertices), "triangles": len(mesh.triangles), "area": mesh.get_surface_area(),
-            "lidar_first_hit_consistency": qc}
+            "lidar_first_hit_consistency": qc, **extra}
 
 
 def extract(args):

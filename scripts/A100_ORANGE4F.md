@@ -391,6 +391,162 @@ with a mesh hit and median and P90 absolute Z error in metres on hits.
 These are training-scan consistency checks. Independent accuracy evaluation
 would require separate measurements.
 
+## Joint multiview geometry and adaptive meshes
+
+[WorldMirror 2.0](https://github.com/Tencent-Hunyuan/HY-World-2.0/blob/main/DOCUMENTATION.md)
+predicts camera Z, normals and confidence jointly from overlapping RGB
+views. The exporter passes known OpenCV camera-to-world poses and resized
+intrinsics. It estimates frustum overlap at 1, 2.5 and 5 m, favors additional
+sources with distinct baselines, and uses up to eight images in each
+forward pass. Each training camera is saved once and may contribute context
+to other groups. The default 784 pixel long side gives 784 × 588 for 4:3
+captures. Inference covers all 3,096 Orange 4F and 2,782 Office training
+cameras for the current captures. Every eighth registered photo in sorted
+order stays out of both targets and context.
+
+The network normalizes translations. After inference, one robust scale
+per group aligns all predicted depths with projected LiDAR from the native
+`points3D.bin`. The exporter records which contributing cameras provided a
+strict or fallback scale vote as counts. Groups without a usable scale stop
+the export and identify the cameras. Run the same command to resume missing
+maps after resolving the cause. The model never sees the LiDAR or an NHT
+checkpoint as an input. The existing [MoGe-3](https://microsoft.github.io/MoGe-3/)
+exports were inferred independently per image with the known field of view.
+
+### Set up once on the CUDA 12.6 server
+
+Run this from the experiment branch. The setup script creates a separate
+`nht-worldmirror` environment with a pinned model runtime and PyTorch cu126,
+then runs a BF16 attention check on the specified GPU. It stages a copy of
+the selected upstream code with a lazy renderer import and PyTorch SDPA.
+The first inference downloads the pinned model weights from Hugging Face.
+The existing `nht-a100` environment runs the viewers, comparison and meshing.
+The adaptive CPU extension needs a C++17 compiler. Warp is for mesh preview.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+python -m pip install 'pybind11==2.13.6' &&
+(python -c 'import open3d' || python -m pip install 'open3d-cpu==0.19.0') &&
+(python -c 'import warp' || python -m pip install 'warp-lang==1.9.1') &&
+bash scripts/setup_nht_worldmirror.sh 0
+```
+
+### Predict and extract all views
+
+Use separate terminals for the two scenes. Both commands launch the
+isolated model environment for any missing predictions. A complete export
+is reused. A finished mesh directory is protected against replacement.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+python -u scripts/extract_moge_mesh.py orange4f --gpu 0 --model worldmirror --fusion adaptive --prepare-missing
+```
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+python -u scripts/extract_moge_mesh.py orange_office --gpu 1 --model worldmirror --fusion adaptive --prepare-missing
+```
+
+To prepare predictions alone, run `conda run --no-capture-output -n nht-worldmirror python -u scripts/prepare_worldmirror.py orange4f --gpu 0`.
+For a custom export use `--output` there and pass the same path as `--cache`
+to the inspector and extractor. Use a fresh folder for changes to camera
+groups, model, scale reference or resolution. `--checkpoint` accepts a local
+folder containing `config.json` and `model.safetensors`.
+
+Under `/data/3dgs_outputs/<scene>/nht/` the exporter writes
+`priors/worldmirror_all/<image>.npz` as each frame becomes available.
+The fields are depth in metres, camera normals, validity, depth confidence,
+joint camera indices, the group multiplier and scale-vote counts.
+Divide valid depth by `group_scale` to recover the original model scale.
+A final `manifest.json` identifies the image, pose, scan and model versions.
+The new mesh is `meshes/worldmirror_direct_adaptive/mesh.ply` with
+`report.json` and `views.jsonl` alongside it.
+
+### Inspect predictions before fusion
+
+Use one command per server from the repository in `nht-a100`. The
+WorldMirror inspector can start before the first map appears. It polls
+for new files while inference runs. The default bind is `0.0.0.0`. Open
+the private URL printed in the terminal. Use `--public-host HOST` to override
+the advertised address. The default ports are 8120 and 8121 for MoGe-3 and
+8130 and 8131 for WorldMirror, respectively.
+
+```bash
+python -u scripts/inspect_moge.py orange4f --gpu 0
+python -u scripts/inspect_moge.py orange4f --gpu 0 --model worldmirror
+python -u scripts/inspect_moge.py orange_office --gpu 1
+python -u scripts/inspect_moge.py orange_office --gpu 1 --model worldmirror
+```
+
+Compare RGB, predicted Z, normals, projected scanner Z, Z residuals and
+neighbor agreement at the same pixel. Check the sides of shelves, the
+top and underside of desks, and glass. The initial WorldMirror view
+includes its group scale. An optional per-image fit is for inspection only.
+The neighbors for the consistency diagnostic are separate from the joint
+input cameras. The MoGe-3 inspector uses the existing all-view exports.
+
+### Compare both predictors
+
+Run after both prediction sets are complete. These commands can run before
+the meshes finish. Each produces `nht/geometry_comparison.json` in the scene
+output folder with aggregate and per-image results.
+
+```bash
+python -u scripts/compare_nht_geometry.py orange4f --gpu 0
+python -u scripts/compare_nht_geometry.py orange_office --gpu 1
+```
+
+The comparison undoes WorldMirror's group multiplier, samples both maps at
+the lower resolution, fits one scale per model per view on alternating
+32-pixel tiles, and scores matching LiDAR returns on the complementary
+tiles. Lower median, P90 and edge median absolute Z errors are better.
+Higher fractions within 5 cm and higher coverage are better. Each included
+camera gets equal weight. Edges use a measured depth jump exceeding both
+10 cm and 5% of the nearest depth in a 5 × 5 window. The report lists
+skipped views and the number with at least 32 scored edge pixels. This
+measures unfused depth shape. The scan is a shared reference and can
+contain registration errors, occlusion artifacts or missing returns.
+
+### What changes in adaptive fusion
+
+The pipeline keeps measured front surfaces, checks learned pixels against
+neighbor views and uses predicted normals to complete depth. It preserves
+the joint model's group scale throughout fusion. A tiled directional
+point-to-plane TSDF separates opposing normals so observations on the two
+sides of a panel can contribute distinct surfaces. Cells use 5, 10 or
+20 mm spacing by default, with local refinement driven by pixel footprint,
+depth edges and changes of orientation. The support radius is twice the
+local spacing. These are sampling distances. No method here guarantees
+millimetre accuracy or recovers unobserved faces.
+
+The CPU extractor shares vertices at tile and resolution boundaries.
+Cleanup removes detached components below 4 cm². The simplifier protects
+boundaries and sharp features, and targets 25% of the input triangles with
+a 2.5 mm local plane tolerance. Set `--target-ratio 1` to skip simplification
+or `--min-component-area 0` to keep all components. The `report.json` file
+records actual triangle counts and the final mesh's scan-ray consistency.
+Temporary samples can occupy up to about 19 GiB for the 3,096 default
+784 × 588 views, plus prediction files and mesh storage. The final mesh,
+cleanup and simplification also use host RAM. Only prediction export
+resumes automatically after interruption.
+
+For a matched fusion comparison run the commands below on existing MoGe-3
+predictions. The resulting `meshes/moge3_direct_adaptive` folder stays
+separate. Restart the live GPU preview after updating and select the two
+**Adaptive mesh** entries for a synchronized camera comparison.
+
+```bash
+python -u scripts/extract_moge_mesh.py orange4f --gpu 0 --model moge3 --fusion adaptive
+python -u scripts/extract_moge_mesh.py orange_office --gpu 1 --model moge3 --fusion adaptive
+```
+
 ## Live GPU previews of saved models
 
 Run `git pull --ff-only` once from the experiment branch. Then start one

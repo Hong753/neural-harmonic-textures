@@ -31,6 +31,23 @@ class FusionTest(unittest.TestCase):
         n = (n / n.norm()).expand(48, 64, 3)
         return View(pose, K, z, n, depth)
 
+    def test_paired_lidar_score_excludes_scale_pixels_and_missing_data(self):
+        from compare_nht_geometry import masks, paired
+        z = np.full((96, 128), 2., np.float32)
+        z[:, 53:] = 4.
+        fit = masks(z.shape)
+        first, second = z * .5, z * 3.
+        first[~fit] += .125
+        second[~fit & (np.indices(z.shape)[0] < 5)] = 0.
+        score = paired(z, (first, second))
+        self.assertLess(score["common_rays"], score["scan_rays"])
+        self.assertEqual(score["moge3"]["scale"], 2.)
+        self.assertEqual(score["moge3"]["median_cm"], 25.)
+        self.assertEqual(score["moge3"]["edge_median_cm"], 25.)
+        self.assertLess(score["worldmirror"]["p90_cm"], .001)
+        self.assertLess(score["worldmirror"]["coverage_pct"], 100.)
+        self.assertIsNone(paired(z, (first, np.zeros_like(z))))
+
     def test_normals_control_subpixel_tangent_correction(self):
         # Two different cameras seeing the same sloping plane x + 2z = 4.
         a, b = self.plane(), self.plane(.071)
@@ -178,6 +195,79 @@ class DirectMeshTest(unittest.TestCase):
         for name in self.spec["images"]:
             np.savez_compressed(self.cache / (name + ".npz"), depth=np.full(valid.shape, depth, np.float32),
                                 valid=valid, normal=normals)
+
+    def test_joint_groups_metric_alignment_split_and_resume(self):
+        import prepare_worldmirror as wm
+
+        with (self.model / "points3D.bin").open("wb") as f:
+            f.write(struct.pack("<Q", 96 * 72))
+            for j in range(96 * 72):
+                y, x = divmod(j, 96)
+                xyz = self.origin + [(x + .5 - 47.) * 2 / 86, (y + .5 - 36.) * 2 / 86, 2.]
+                f.write(struct.pack("<Q3d3BdQ", j, *xyz, 0, 0, 0, 0., 0))
+        group_calls = []
+
+        def predict(rgb, K, c2w):
+            num, h, w = rgb.shape[:3]
+            self.assertGreaterEqual(num, 2)
+            self.assertEqual(h % 14, 0)
+            self.assertEqual(w % 14, 0)
+            self.assertEqual(K.shape, (num, 3, 3))
+            self.assertEqual(c2w.shape, (num, 4, 4))
+            self.assertGreater(float(np.ptp(c2w[:, 0, 3])), .025)
+            group_calls.append(num)
+            d = np.full((num, h, w), 1.6, np.float32)
+            normal = np.zeros((*d.shape, 3), np.float32)
+            normal[..., 2] = -1.
+            return dict(depth=d, normal=normal, confidence=np.ones_like(d))
+
+        self.args.source = self.raw
+        self.args.device = "cpu"
+        self.args.model = "worldmirror"
+        self.args.checkpoint = None
+        self.args.group_size = 4
+        wm.export(self.args, lambda *_: predict)
+        first = len(group_calls)
+        self.assertGreater(first, 1)
+        self.assertLess(first, 7)
+        source, out, spec = mesh.input_paths(self.args, self.root / self.args.scene)
+        cams, _, count = mesh.read_cameras(source, out, spec)
+        self.assertEqual((len(cams), count), (7, 9))
+        for i, cam in cams.items():
+            with np.load(cam["path"]) as data:
+                self.assertIn(i, data["joint_camera_indices"])
+                self.assertFalse(set(data["joint_camera_indices"]) & {0, 8})
+                self.assertEqual(data["depth"].shape, (72, 96))
+                np.testing.assert_allclose(data["depth"], 2., atol=1.e-5)
+                self.assertAlmostEqual(float(data["group_scale"]), 1.25, places=5)
+        wm.export(self.args, lambda *_: self.fail("A complete export must not load the network"))
+        cams[2]["path"].unlink()
+        wm.export(self.args, lambda *_: predict)
+        self.assertEqual(len(group_calls), first + 1)
+        with self.assertRaises(ValueError):
+            mesh.read_cameras(source, out, dict(spec, poses_sha256="stale"))
+        with self.assertRaisesRegex(ValueError, "LiDAR changed"):
+            mesh.read_cameras(source, out, dict(spec, scan_sha256="stale"))
+        self.assertEqual(spec["revision"], wm.MODEL_REVISION)
+        from compare_nht_geometry import compare
+        report = compare(self.args)
+        self.assertEqual(report["views"], 7)
+        self.assertEqual(report["edge_views"], 0)
+        for stats in report["summary"].values():
+            self.assertLess(stats["median_cm"], .001)
+        self.assertTrue((self.root / "orange4f/nht/geometry_comparison.json").is_file())
+        if importlib.util.find_spec("open3d") and importlib.util.find_spec("pybind11"):
+            self.args.fusion = "adaptive"
+            self.args.target_ratio = .25
+            self.args.simplify_tolerance = .0025
+            self.args.voxel_size = .005
+            result = mesh.extract(self.args)
+            self.assertEqual(result["method"], "worldmirror_direct")
+            self.assertFalse(result["lidar_calibration"]["per_view_refit"])
+            self.assertEqual(result["adaptive"]["cell_sizes_m"], [.005, .01, .02])
+            self.assertGreater(result["simplification"]["input_triangles"], result["triangles"])
+            self.assertLess(result["lidar_first_hit_consistency"]["median_abs_z"], .005)
+            self.assertTrue((self.output / "worldmirror_direct_adaptive/mesh.ply").is_file())
 
     def test_reject_wrong_views_or_fingerprint(self):
         for changed in (dict(inputs_sha256="stale"), dict(images=self.spec["images"][:-1]),

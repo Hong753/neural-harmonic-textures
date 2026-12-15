@@ -106,7 +106,7 @@ def _complete(view, z, prior, fixed, active, voxel, normal_degrees):
 
 
 @torch.no_grad()
-def hybrid_depth(view, confirmed, scan, voxel, far, *, normal_degrees=30.):
+def hybrid_depth(view, confirmed, scan, voxel, far, *, normal_degrees=30., return_anchors=False):
     """Produce a single camera-Z observation per pixel for TSDF integration.
 
     The projected aggregate scan has no original scanner visibility. Use
@@ -148,4 +148,7 @@ def hybrid_depth(view, confirmed, scan, voxel, far, *, normal_degrees=30.):
                            fill & used, fill & used & ((out - prior).abs() > .001), used)])
     keys = ("projected_lidar", "lidar_anchors", "lidar_without_moge_support", "lidar_behind_foreground",
             "blocked_fills", "moge_fills", "fills_adjusted_over_1mm", "integrated")
-    return out.cpu().numpy(), dict(zip(keys, values.cpu().tolist()))
+    result = out.cpu().numpy(), dict(zip(keys, values.cpu().tolist()))
+    if return_anchors:
+        return (*result, anchors.cpu().numpy())
+    return result

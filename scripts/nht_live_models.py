@@ -210,11 +210,11 @@ class LiveScene:
                 break
 
     def moge_meshes(self, notices):
-        """Find scene-level MoGe-3 exports independently of saved Gaussian checkpoints."""
+        """Find scene-level geometry exports independently of saved Gaussian checkpoints."""
         seen = set()
         sources = (self.raw, Path(self.probe["source_scene"]).resolve())
-        for directory in sorted((self.parent / "nht/meshes").glob("moge3_direct*")):
-            match = re.fullmatch(r"moge3_direct(?:_(.+))?", directory.name)
+        for directory in sorted((self.parent / "nht/meshes").glob("*_direct*")):
+            match = re.fullmatch(r"(moge3|worldmirror)_direct(?:_(.+))?", directory.name)
             if not match or directory.is_symlink():
                 continue
             mesh, report = directory / "mesh.ply", directory / "report.json"
@@ -226,27 +226,30 @@ class LiveScene:
                 if not size or (device, inode) in seen:
                     continue
                 info = json.loads(report.read_text())
-                if (not isinstance(info, dict) or info.get("method") != "moge3_direct"
+                if (not isinstance(info, dict) or info.get("method") != match[1] + "_direct"
                         or info.get("scene") != self.scene
                         or info.get("coordinate_frame") != "original COLMAP world"
                         or info.get("scale_mode") not in ("metric", "lidar", "manual")):
-                    raise ValueError("Invalid MoGe-3 mesh report for this scene or coordinate frame")
+                    raise ValueError("Invalid mesh report for this scene or coordinate frame")
                 # Legacy reports predate the fusion field. Scale calibration alone
                 # does not make LiDAR a source of geometry.
                 fusion = info.get("fusion", "moge")
-                if fusion not in ("moge", "hybrid") or (fusion == "hybrid" and info["scale_mode"] != "lidar"):
-                    raise ValueError("Invalid MoGe-3 fusion or scale mode")
+                if fusion not in ("moge", "hybrid", "adaptive") or (fusion != "moge" and info["scale_mode"] != "lidar"):
+                    raise ValueError("Invalid mesh fusion or scale mode")
                 source = Path(info["source_scene"])
                 if not source.is_absolute() or source.resolve() not in sources:
-                    raise ValueError("MoGe-3 mesh belongs to a different capture")
+                    raise ValueError("Mesh belongs to a different capture")
             except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
                 notices.append(f"{self.relative(directory)} · {exc}")
                 continue
             seen.add((device, inode))
-            label = "MoGe-3 + LiDAR · Mesh" if fusion == "hybrid" else "MoGe-3 · Mesh"
-            suffix = match[1] or ""
-            if fusion == "hybrid":
-                suffix = re.sub(r"^hybrid(?:_|$)", "", suffix)
+            label = "MoGe-3" if match[1] == "moge3" else "WorldMirror 2.0"
+            if fusion != "moge":
+                label += " + LiDAR"
+            label += " · Adaptive mesh" if fusion == "adaptive" else " · Mesh"
+            suffix = match[2] or ""
+            if fusion != "moge":
+                suffix = re.sub("^" + fusion + "(?:_|$)", "", suffix)
             if suffix:
                 label += " · " + suffix.replace("_", " ")
             # MeshRenderer transforms world vertices once. draw() keeps the normalized camera.

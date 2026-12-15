@@ -136,6 +136,18 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(len(data["notices"]), 2)
         self.assertTrue(all("fusion" in note for note in data["notices"]))
 
+    def test_adaptive_models_have_distinct_labels_and_share_camera_frame(self):
+        self.moge_mesh("_adaptive", scale_mode="lidar", fusion="adaptive")
+        path = self.moge_mesh("_wm", scale_mode="lidar", fusion="adaptive", method="worldmirror_direct")
+        joint = path.rename(path.parent / "worldmirror_direct_adaptive")
+        data = self.view.catalog()
+        meshes = {m["name"]: self.view.models[m["id"]] for m in data["models"] if m["kind"] == "mesh"}
+        self.assertEqual(set(meshes), {"MoGe-3 + LiDAR · Adaptive mesh", "WorldMirror 2.0 + LiDAR · Adaptive mesh"})
+        first, second = meshes["MoGe-3 + LiDAR · Adaptive mesh"], meshes["WorldMirror 2.0 + LiDAR · Adaptive mesh"]
+        self.assertEqual(second.path, joint / "mesh.ply")
+        np.testing.assert_allclose(first.transform, second.transform)
+        self.assertFalse(data["notices"])
+
     def test_render_identical_pose_and_gt_restriction(self):
         ids = [m["id"] for m in self.view.catalog()["models"]]
         req = dict(ids=ids, index=1, yaw=.1, pitch=-.2, offset=[1., 0., 0.], width=128, lossless=True)

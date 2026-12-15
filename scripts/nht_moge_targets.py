@@ -61,7 +61,7 @@ class _DiskViews(Mapping):
         return len(self._entries)
 
 
-def _read_prediction(file, native_size, export_side, max_side):
+def _read_prediction(file, native_size, export_side, max_side, *, preserve_edges=False):
     """Nearest samples avoid mixing foreground and background across a depth edge."""
     with np.load(file, allow_pickle=False) as data:
         depth, normal, valid = data["depth"], data["normal"], data["valid"]
@@ -84,9 +84,10 @@ def _read_prediction(file, native_size, export_side, max_side):
     depth[~valid], normal[~valid], length[~valid] = 0, 0, 1
     normal /= length[:, :, None]
     # Discard both sides of sharp predicted depth edges and invalid silhouettes on the loss grid.
-    low = minimum_filter(depth, size=3)
-    high = maximum_filter(depth, size=3)
-    valid &= (low > 0) & (high <= 1.15 * low)
+    if not preserve_edges:
+        low = minimum_filter(depth, size=3)
+        high = maximum_filter(depth, size=3)
+        valid &= (low > 0) & (high <= 1.15 * low)
     return depth, normal, valid
 
 
