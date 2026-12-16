@@ -1,5 +1,8 @@
 # Orange4F on three 80 GB A100s
 
+For a separate trainer that optimizes an explicit triangle mesh and its
+surface-bound texture disks together, see [Mesh NHT](MESH_NHT.md).
+
 For the continuous arm with local LiDAR plane constraints, see
 [LiDAR-guided planar NHT](PLANAR_NHT.md).
 
