@@ -624,6 +624,67 @@ python -u scripts/extract_moge_mesh.py orange4f --gpu 0 --model moge3 --fusion a
 python -u scripts/extract_moge_mesh.py orange_office --gpu 1 --model moge3 --fusion adaptive
 ```
 
+## Preview very large meshes from the terminal
+
+Run `scripts/view_large_mesh.py` on the server that stores the mesh.
+It defaults to the `worldmirror_direct_adaptive_covis32/mesh.ply` export
+under the scene's `nht/meshes`. If absent it uses the largest direct mesh
+there. Check the printed source path, or specify `--mesh /path/to/mesh.ply`
+for an exact file. Use `--info` for vertex and triangle counts without
+loading the geometry. For the Open3D binary export, double XYZ and normals
+with RGB occupy 51 bytes per vertex. Each indexed face adds 13 bytes.
+
+### Full-detail PNGs with no display or CUDA
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+python -u scripts/view_large_mesh.py orange4f
+```
+
+Replace `orange4f` with `orange_office` for the other capture. The default
+produces a contact sheet and color and shaded PNGs for four recorded
+cameras. Use `--views 0 500 1500 2500 --width 2048` to choose specific
+zero-based camera indices in sorted COLMAP order. At most 16 cameras and
+32 million pixels can be rendered together. A single pass reads the
+original triangles for all requested views, with a bounded vertex cache,
+face batches and one depth buffer per view. Storage speed and face order
+affect runtime. No mesh-sized temporary files are needed for PNGs.
+
+The terminal prints the path of `preview.png`. The images go to
+`/data/3dgs_outputs/<scene>/nht/mesh_previews/<mesh-directory>/`.
+Re-running updates the preview images. Set `--output` to keep separate
+sets. The original PLY stays untouched. The supported input is a binary
+little-endian triangle PLY in original COLMAP coordinates with XYZ, optional
+normals and optional uchar RGB. Both preview modes compile small C++17
+helpers on first use. Set `CXX=/usr/bin/g++` if needed.
+
+### Interactive navigation on a smaller copy
+
+Use the same environment with Warp and Open3D installed. Run one command
+per terminal.
+
+```bash
+python -u scripts/view_large_mesh.py orange4f --serve --gpu 0 --port 8140
+python -u scripts/view_large_mesh.py orange_office --serve --gpu 1 --port 8141
+```
+
+The first run streams the file to make a separate copy with up to
+2,000,000 triangles. The temporary vertex map needs 4 bytes of disk space
+per original vertex in the output filesystem. Use `--max-faces 5000000`
+for more detail or `--proxy-only` to create just the copy. Subsequent
+launches with the same source and triangle budget reuse that copy.
+
+Open the private URL printed once the copy is ready. The default listener
+binds to `0.0.0.0`. Use `--public-host HOST` to choose the advertised address.
+The viewer only loads the copy, with one GPU ray tracing index at a time.
+Select clay, color or normals and compare with a recorded photo at a
+registered camera. Clustering may merge close surfaces, remove small
+objects or introduce holes. Check questionable areas with full-detail PNGs
+before attributing these effects to the reconstruction.
+
 ## Live GPU previews of saved models
 
 Run `git pull --ff-only` once from the experiment branch. Then start one
