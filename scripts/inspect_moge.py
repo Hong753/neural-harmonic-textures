@@ -130,6 +130,9 @@ class Inspector:
     def refresh(self):
         """Publish only completed maps. Camera IDs stay stable as exports arrive out of order."""
         if self.world:
+            if not self.metadata.get("groups"):
+                from nht_prior_cloud import group_plan
+                self.metadata["groups"] = group_plan(self)
             manifest = self.cache / "manifest.json"
             config = manifest if manifest.is_file() else self.cache / ".config.json"
             if json.loads(config.read_text()) != self.spec:
@@ -241,10 +244,21 @@ class Inspector:
         if type(index) is not int or index not in self.status.get("available", ()):
             raise ValueError("Select a training view after initialization.")
         if "cloud" in request:
-            if not self.world or request["cloud"] not in ("neighbors", "group", "scene"):
+            scope = request["cloud"]
+            if not self.world or scope not in ("neighbors", "group", "pass", "scene", "all", "detail", "scan"):
                 raise ValueError("Select a WorldMirror cloud scope.")
-            from nht_prior_cloud import cloud
-            response = cloud(self, index, request["cloud"])
+            if scope == "all":
+                from nht_prior_stream import overview
+                response = overview(self, index, request.get("indices"))
+            elif scope == "detail":
+                from nht_prior_detail import detail
+                response = detail(self, index, request.get("indices"), request.get("center"), request.get("radius"))
+            elif scope == "scan":
+                from nht_prior_cloud import scan_overview
+                response = scan_overview(self, index)
+            else:
+                from nht_prior_cloud import cloud
+                response = cloud(self, index, scope)
             payload = json.dumps(response, allow_nan=False, separators=(",", ":")).encode()
             return "application/json", gzip.compress(payload, compresslevel=1), {"Content-Encoding": "gzip"}
         if self.last is None or self.last[0] != index:

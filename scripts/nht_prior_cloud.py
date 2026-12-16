@@ -1,6 +1,8 @@
 """Bounded point samples from saved prior maps in the selected camera frame."""
 
 import base64
+import hashlib
+import json
 
 import numpy as np
 from PIL import Image
@@ -108,13 +110,95 @@ def _sample(cam, ref, side, budget, ordinal):
     return cloud, dict(name=cam["name"], pose=pose.tolist(), K=K.tolist(), w=w, h=h, count=len(x))
 
 
+def group_plan(preview):
+    """Read the exporter plan and preserve stable training indices during inference."""
+    path = preview.cache / "groups.json"
+    if not path.is_file():
+        return []
+    data = json.loads(path.read_bytes())
+    encoded = (json.dumps(preview.spec, indent=2) + "\n").encode()
+    if data.get("config_sha256") != hashlib.sha256(encoded).hexdigest():
+        raise ValueError("The group plan does not match these predictions.")
+    result, used = [], set()
+    for group in data["groups"]:
+        ids, targets = group["inputs"], group["targets"]
+        if (not targets or not 2 <= len(ids) <= preview.spec["group_size"]
+                or any(type(i) is not int or i not in preview.train_index for i in ids + targets)
+                or len(set(ids)) != len(ids) or len(set(targets)) != len(targets)
+                or not set(targets).issubset(ids) or used.intersection(targets)):
+            raise ValueError("Invalid prediction group in groups.json")
+        used.update(targets)
+        result.append(dict(inputs=[preview.train_index[i] for i in ids],
+                           targets=[preview.train_index[i] for i in targets]))
+    if used != set(preview.ids):
+        raise ValueError("The group plan does not cover the training cameras.")
+    return result
+
+
+def _pass_info(preview, index, cameras):
+    """Identify targets by network input order, saved scale and group plan."""
+    anchor = preview.cams[preview.ids[index]]
+    with np.load(anchor["path"], allow_pickle=False) as frame:
+        inputs = frame["joint_camera_indices"].tolist()
+        scale = float(frame["group_scale"])
+    plan = next((g for g in preview.status.get("groups", []) if index in g["targets"]), None)
+    if plan and plan["inputs"] != [preview.train_index[i] for i in inputs]:
+        raise ValueError("Saved camera order disagrees with the WorldMirror plan")
+    matching = []
+    for key in cameras:
+        if plan and preview.train_index[key] not in plan["targets"]:
+            continue
+        with np.load(preview.cams[key]["path"], allow_pickle=False) as frame:
+            if ("joint_camera_indices" in frame and frame["joint_camera_indices"].tolist() == inputs
+                    and "group_scale" in frame and np.isclose(float(frame["group_scale"]), scale, rtol=1.e-6, atol=0)):
+                matching.append(key)
+    if not matching or matching[0] != preview.ids[index]:
+        raise ValueError("Missing joint prediction for the selected camera")
+    ref = anchor["c2w"]
+    poses = []
+    for key in inputs:
+        cam = preview.cams[key]
+        pose = np.eye(4)
+        pose[:3, :3] = ref[:3, :3].T @ cam["c2w"][:3, :3]
+        pose[:3, 3] = ref[:3, :3].T @ (cam["c2w"][:3, 3] - ref[:3, 3])
+        poses.append(dict(index=preview.train_index[key], K=cam["K"].tolist(), pose=pose.tolist(),
+                          w=cam["size"][0], h=cam["size"][1], same_group=key in matching))
+    return matching, poses
+
+
 def cloud(preview, index, scope):
     """Return camera metadata and packed 20-byte little-endian point records."""
-    cameras, pending = _cameras(preview, index, scope)
+    cameras, pending = _cameras(preview, index, "group" if scope == "pass" else scope)
+    extra, matching = {}, []
+    if scope in ("group", "pass"):
+        matching, poses = _pass_info(preview, index, cameras)
+        extra = dict(inputs=poses, same_group=len(matching))
+        if scope == "pass":
+            cameras = matching
     ref = np.asarray(preview.cams[cameras[0]]["c2w"], dtype=np.float64)
     views, records = [], bytearray()
     for ordinal, key in enumerate(cameras):
         points, meta = _sample(preview.cams[key], ref, preview.side, MAX_POINTS // len(cameras), ordinal)
-        views.append(dict(**meta, index=preview.train_index[key], start=len(records) // POINT.itemsize))
+        views.append(dict(**meta, index=preview.train_index[key], start=len(records) // POINT.itemsize,
+                          same_group=not extra or key in matching))
         records.extend(points.tobytes())
-    return dict(points=base64.b64encode(records).decode("ascii"), views=views, pending=pending)
+    return dict(points=base64.b64encode(records).decode("ascii"), views=views, pending=pending, **extra)
+
+
+def scan_overview(preview, index):
+    """Sample the entire centered LiDAR scan in the same frame as the overview."""
+    if preview.points is None or not len(preview.points):
+        return dict(scan=None)
+    if type(index) is not int or index not in preview.status.get("available", ()):
+        raise ValueError("Select an available training camera")
+    import torch
+    scan = preview.points
+    ref = preview.cams[preview.ids[index]]["c2w"]
+    # One return from each equal-length interval. Avoid copying the whole
+    # scanner capture back to the host or allocating a permutation of it.
+    n = min(len(scan), MAX_POINTS)
+    rows = ((2*torch.arange(n, device=scan.device) + 1)*len(scan)) // (2*n)
+    xyz = (scan[rows] - scan.new_tensor(ref[:3, 3])) @ scan.new_tensor(ref[:3, :3])
+    records = np.zeros(n, dtype=POINT)
+    records["xyz"] = xyz.cpu().numpy()
+    return dict(scan=base64.b64encode(records.tobytes()).decode("ascii"))

@@ -1,6 +1,8 @@
 """WorldMirror samples, live readiness and camera-frame geometry."""
 
 import base64
+import hashlib
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -35,7 +37,6 @@ class TestPriorCloud(unittest.TestCase):
 
     def test_inspector_2d_and_cloud_requests_are_independent(self):
         import gzip
-        import json
         self.publish(3)
         self.publish(1)
         def request(**params):
@@ -50,6 +51,32 @@ class TestPriorCloud(unittest.TestCase):
         self.assertEqual(request(), frame)
         with self.assertRaisesRegex(ValueError, "scope"):
             request(cloud="bad")
+
+    def test_group_plan_separates_targets_from_other_group_maps(self):
+        encoded = (json.dumps(self.preview.spec, indent=2) + "\n").encode()
+        groups = [dict(inputs=[1, 3, 4, 7], targets=[1, 3]),
+                  dict(inputs=[4, 7, 1], targets=[4, 7]),
+                  dict(inputs=[2, 5, 6], targets=[2, 5, 6])]
+        plan = dict(config_sha256=hashlib.sha256(encoded).hexdigest(), groups=groups)
+        (self.cache / "groups.json").write_text(json.dumps(plan))
+        self.publish(1, groups[0]["inputs"])
+        self.publish(4, groups[1]["inputs"])
+        self.assertEqual(self.preview.status["groups"][0], dict(inputs=[0, 2, 3, 6], targets=[0, 2]))
+        self.assertEqual(len(prior.cloud(self.preview, 0, "pass")["views"]), 1)
+        self.publish(3, groups[0]["inputs"])
+        strict = prior.cloud(self.preview, 0, "pass")
+        self.assertEqual([v["index"] for v in strict["views"]], [0, 2])
+        self.assertEqual([v["index"] for v in strict["inputs"]], [0, 2, 3, 6])
+        self.assertEqual([v["same_group"] for v in strict["inputs"]], [True, True, False, False])
+        expanded = prior.cloud(self.preview, 0, "group")
+        self.assertEqual([v["index"] for v in expanded["views"]], [0, 2, 3])
+        self.assertFalse(expanded["views"][-1]["same_group"])
+        self.assertEqual(expanded["same_group"], 2)
+        self.assertEqual(expanded["pending"], 1)
+        self.publish(3, [3, 1, 4, 7])
+        self.assertEqual(len(prior.cloud(self.preview, 0, "pass")["views"]), 1)
+        with self.assertRaisesRegex(ValueError, "order"):
+            prior.cloud(self.preview, 2, "pass")
 
     def test_partial_group_and_rigid_transform(self):
         self.publish(7)

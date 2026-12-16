@@ -560,22 +560,48 @@ export. It can run during inference or during training, without any mesh
 or checkpoint. Use `--cpu` in place of `--gpu 0` or `--gpu 1` to keep the
 training GPUs free. The browser draws 3D points using WebGL.
 
-In 2D, **Show confidence** switches the support panel to per-image
-confidence percentiles. Hover to see a pixel's rank. In 3D, try **Joint
-inputs → By camera → Side** and turn on **LiDAR**. Orbit by dragging,
-Shift-drag to pan and scroll to zoom. Drop the lowest-confidence points
-with the slider, then toggle WorldMirror to isolate the orange scan.
-The scan overlay uses projected returns from the selected view only.
+**3D cloud** opens **Inference group**. Use **Prev group**, **Next group**
+or the numbered selector to move through the original `groups.json` plan.
+Each group displays all input camera frustums and up to 500,000 points
+from its saved target maps. The camera list can isolate a single target.
+Choose **By camera**, turn on **LiDAR** and rotate to inspect surface alignment.
+In a covis32 group there can be up to 32 inputs and up to 16 target cameras.
+The exporter saves predictions for targets only. **Include context maps
+from other groups** adds each context camera's own saved prediction when
+available. These optional maps may have a different group multiplier.
+Without a group plan, select a camera by filename to browse its group.
+
+**All views** is optional. The progress bar counts training maps.
+Each batch spans the capture so you can start inspecting the room before
+the last batch arrives. The inspector picks up new maps as they finish.
+The first load reads the RGB and prediction files. Samples are cached
+in server RAM while the viewer is running. No mesh or extra files are written.
+
+1. Drag to orbit, Shift-drag to pan and scroll to zoom. Use **Cut front**
+   to move through a ceiling or wall along the current viewing direction.
+   The slice reaches the orbit center at 50%. **Fit** resets the cut.
+2. Double-click a visible prediction to inspect a sphere with a radius
+   of 25 cm to 4 m. The viewer searches the loaded samples for overlapping
+   cameras and selects up to 24 by coverage and angular diversity.
+   It crops the original depth maps before sampling up to 500,000 points.
+3. Choose **By camera** and **Side**, then enable **LiDAR**. Isolate one
+   camera by filename to see which views disagree. **← All views** returns
+   to the previous orbit and resumes any unfinished batches.
+4. In 2D, **Show confidence** switches the support panel to per-image
+   confidence percentiles. Hover to see a pixel's rank.
 
 | 3D selection | Content |
 |---|---|
+| All views | Every ready training camera, up to 3.2 million unfused points per scene. Colors repeat after 255 camera IDs |
 | Selected view | Every valid depth pixel from the chosen image |
 | Nearby views | Selected image plus up to five available training neighbors |
-| Joint inputs | Available saved predictions for cameras used in this forward pass. A context camera's own map may come from another group |
-| Scene overview | Selected image plus up to 96 other ready views sampled along the training sequence |
+| Inference group | The selected camera's group, limited by default to saved targets with matching input order and group scale |
+| Quick overview | Selected image plus up to 96 other ready views sampled along the training sequence |
 
-Multi-view previews sample up to 500,000 points. **Refresh cloud** picks
-up newly published maps. The 3D view always uses the saved group scale
+**All views** overlays up to 500,000 raw scan points sampled from the
+whole scene. The detail view loads up to 100,000 raw returns inside the
+same sphere. Other modes overlay the selected camera's projected LiDAR.
+The 3D view always uses the saved group scale
 and poses, independent of the optional 2D per-view fit. Camera rotations
 transform all normals into the selected camera's coordinate system.
 Separate colored layers on a flat wall can indicate disagreement across
