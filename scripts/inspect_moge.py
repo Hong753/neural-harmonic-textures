@@ -193,8 +193,12 @@ class Inspector:
             scan[~np.isfinite(scan)] = 0.
         stats = compare(z, scan)
         joint = None
+        confidence = None
         if self.world:
             with np.load(cam["path"], allow_pickle=False) as data:
+                if "depth_confidence" in data:
+                    from nht_prior_cloud import confidence_u8
+                    confidence = encode(confidence_u8(data["depth_confidence"], z > 0).tobytes())
                 if "joint_camera_indices" in data:
                     indices = data["joint_camera_indices"]
                     if indices.ndim != 1 or indices.dtype.kind not in "iu":
@@ -226,6 +230,7 @@ class Inspector:
             normal[..., 3] = confirmed > 0
             stats["confirmed"] = support["integrated"]
         return dict(index=index, name=cam["name"], w=w, h=h, stats=stats, joint=joint,
+                    K=view.K.tolist(), confidence=confidence,
                     peers=[self.cams[i]["name"] for i in peers], rgb=encode(photo.getvalue()),
                     depth=encode(z.astype("<f4", copy=False).tobytes()),
                     scan=encode(scan.astype("<f4", copy=False).tobytes()) if stats["hits"] else None,
@@ -235,6 +240,13 @@ class Inspector:
         index = request.get("index")
         if type(index) is not int or index not in self.status.get("available", ()):
             raise ValueError("Select a training view after initialization.")
+        if "cloud" in request:
+            if not self.world or request["cloud"] not in ("neighbors", "group", "scene"):
+                raise ValueError("Select a WorldMirror cloud scope.")
+            from nht_prior_cloud import cloud
+            response = cloud(self, index, request["cloud"])
+            payload = json.dumps(response, allow_nan=False, separators=(",", ":")).encode()
+            return "application/json", gzip.compress(payload, compresslevel=1), {"Content-Encoding": "gzip"}
         if self.last is None or self.last[0] != index:
             payload = json.dumps(self.frame(index), allow_nan=False, separators=(",", ":")).encode()
             self.last = index, gzip.compress(payload, compresslevel=1)
@@ -243,7 +255,9 @@ class Inspector:
 
 class Handler(PreviewHandler):
     def do_GET(self):
-        if self.path == "/":
+        if self.path == "/prior_cloud.js":
+            self.reply(200, "text/javascript; charset=utf-8", HTML.with_name("prior_cloud.js").read_bytes())
+        elif self.path == "/":
             html = HTML.read_bytes()
             if self.server.preview.world:
                 html = html.replace(b"MoGe-3", b"WorldMirror").replace(b"Single-image predictions", b"Joint predictions")

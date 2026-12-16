@@ -552,6 +552,35 @@ Expand the network input list to see each camera's capture index offset and
 baseline in metres. A ready camera opens its own prediction. The consistency
 diagnostic has a separate list of neighbors. The MoGe-3 inspector uses the existing all-view exports.
 
+### Inspect WorldMirror in 2D and 3D
+
+Use the WorldMirror commands above. The same private page has **2D maps**
+and **3D cloud** tabs. It reads predictions directly from the selected
+export. It can run during inference or during training, without any mesh
+or checkpoint. Use `--cpu` in place of `--gpu 0` or `--gpu 1` to keep the
+training GPUs free. The browser draws 3D points using WebGL.
+
+In 2D, **Show confidence** switches the support panel to per-image
+confidence percentiles. Hover to see a pixel's rank. In 3D, try **Joint
+inputs → By camera → Side** and turn on **LiDAR**. Orbit by dragging,
+Shift-drag to pan and scroll to zoom. Drop the lowest-confidence points
+with the slider, then toggle WorldMirror to isolate the orange scan.
+The scan overlay uses projected returns from the selected view only.
+
+| 3D selection | Content |
+|---|---|
+| Selected view | Every valid depth pixel from the chosen image |
+| Nearby views | Selected image plus up to five available training neighbors |
+| Joint inputs | Available saved predictions for cameras used in this forward pass. A context camera's own map may come from another group |
+| Scene overview | Selected image plus up to 96 other ready views sampled along the training sequence |
+
+Multi-view previews sample up to 500,000 points. **Refresh cloud** picks
+up newly published maps. The 3D view always uses the saved group scale
+and poses, independent of the optional 2D per-view fit. Camera rotations
+transform all normals into the selected camera's coordinate system.
+Separate colored layers on a flat wall can indicate disagreement across
+views. Check the 2D residuals and camera alignment before blaming fusion.
+
 ### Compare WorldMirror grouping strategies
 
 If the old and new exports are both complete, use the following from

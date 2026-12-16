@@ -40,6 +40,15 @@ details{margin-top:8px;max-width:1250px}summary{color:var(--ink)}
 #members small{font-size:11px}#members .on{background:#173730;opacity:1}
 #members button:disabled:not(.on){cursor:default;opacity:.65}
 #groupChecks{color:#a9caff;margin-bottom:0;overflow-wrap:anywhere}
+#modes{display:flex;gap:0;margin-right:6px}#modes button:first-child{border-radius:7px 0 0 7px}#modes button:last-child{border-radius:0 7px 7px 0}
+#modes button.on{background:#153831}
+#cloud{border:1px solid var(--line);border-radius:9px;background:var(--panel);overflow:hidden}
+#cloud .row{padding:8px 12px}#cloud label{display:inline-flex;align-items:center;gap:5px;font-size:13px}
+#cloud input[type=range]{padding:0;width:95px}#cloud select{padding:5px}
+#cloudCanvas{width:100%;height:clamp(320px,67vh,1100px);max-height:none;cursor:grab;object-fit:fill}
+#cloudCanvas:active{cursor:grabbing}#cloudInfo{color:var(--a)}#cloudBar{position:absolute;bottom:14px;left:16px;text-shadow:0 1px 3px #000;pointer-events:none;font-size:12px}
+#scaleBar{border:solid #eef4f7;border-width:0 1px 2px;height:6px}
+#cloudNotice{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);padding:10px 15px;border:1px solid var(--line);border-radius:7px;background:var(--panel);pointer-events:none}
 @media(max-width:980px){#views{grid-template-columns:repeat(2,minmax(0,1fr))}#numbers{grid-template-columns:repeat(3,1fr)}.tools{margin-left:0}}
 @media(max-width:610px){#views{display:block}figure{margin-bottom:10px}#numbers div{padding:5px}#numbers b{font-size:16px}#track{flex-basis:95%}canvas{max-height:none}}
 [hidden]{display:none!important}
@@ -50,12 +59,14 @@ details{margin-top:8px;max-width:1250px}summary{color:var(--ink)}
 <header><h1>MoGe-3 · Depth inspector</h1><span id="scene" hidden></span><small id="model">Single-image predictions</small><span id="status">Connecting…</span>
 <div id="tools" class="tools" hidden>
 <button id="raw" class="on">Raw</button><button id="adjusted" disabled>LiDAR scale</button>
+<button id="showConfidence" hidden>Show confidence</button>
 <label>Depth <select id="far"><option>3</option><option>5</option><option selected>10</option><option>20</option><option>40</option></select> m</label>
 <label>Error ±<select id="limit"><option>5</option><option>10</option><option selected>20</option><option>50</option><option>100</option></select> cm</label>
 <button id="reset">Reset zoom</button></div>
 </header>
 <section id="app" hidden>
 <nav>
+<div id="modes" hidden><button id="mapsTab" class="on">2D maps</button><button id="cloudTab">3D cloud</button></div>
 <button id="prev" aria-label="Previous view">←</button><button id="next" aria-label="Next view">→</button>
 <label>View <input id="number" type="number" min="1"></label><span id="count"></span><small id="progress"></small>
 <input id="track" type="range" min="1" step="1" aria-label="Training view">
@@ -69,6 +80,29 @@ details{margin-top:8px;max-width:1250px}summary{color:var(--ink)}
 <p>Choose an image to open its own saved prediction, which may use a different group. Pending views become available as the export runs.</p>
 <p id="groupChecks"></p>
 </details>
+<section id="cloud" hidden>
+<div class="row">
+<select id="scope" aria-label="Cameras in 3D">
+<option value="one">Selected view</option><option value="neighbors">Nearby views</option>
+<option value="group">Joint inputs</option><option value="scene">Scene overview</option>
+</select>
+<label>Color <select id="colorBy"><option value="0">RGB</option><option value="1">Normals</option><option value="2">By camera</option><option value="3">Confidence</option></select></label>
+<label>Drop lowest <input id="drop" type="range" min="0" max="90" value="0" step="5"><output id="cut">0%</output></label>
+<label>Size <input id="dot" type="range" min="1" max="8" value="2" step=".5"></label>
+<label><input type="checkbox" id="pred" checked> WorldMirror</label>
+<label style="color:#ffab58"><input type="checkbox" id="scan3d"> LiDAR</label>
+<label><input type="checkbox" id="frusta" checked> Cameras</label>
+<div class="row" style="margin-left:auto;padding:0"><button id="front">Front</button><button id="side">Side</button><button id="top">Top</button><button id="fit3d">Fit</button></div>
+</div>
+<div style="position:relative">
+<canvas id="cloudCanvas" aria-label="Orbit WorldMirror depth points"></canvas>
+<div id="cloudBar"><span id="ruler"></span><div id="scaleBar"></div></div>
+<div id="cloudNotice" hidden></div>
+</div>
+<div class="row"><span id="cloudInfo"></span><span id="cloudHint" class="mute"></span><button id="reload3d" style="margin-left:auto">Refresh cloud</button></div>
+<div class="row mute" id="cloudNote" style="padding-top:0"></div>
+</section>
+<section id="mapsPanel">
 <div id="numbers"></div>
 <div id="views"></div>
 <div id="probe">Hover over any map to sample all maps.</div>
@@ -81,7 +115,8 @@ details{margin-top:8px;max-width:1250px}summary{color:var(--ink)}
 <p>Support checks available nearby training cameras. Green requires agreement in depth (5% or 3 cm tolerance), tangent depth and normal direction (within 30°), with more agreeing than contradicting views. Gray includes occlusions, low overlap, grazing angles and disagreements. This diagnostic always uses <span id="supportType">raw maps</span>.</p>
 <p id="joint" hidden></p><p id="peers"></p>
 </details>
-</section></main>
+</section></section></main>
+<script src="/prior_cloud.js"></script>
 <script>
 'use strict';
 const $=id=>document.getElementById(id), set=(id,t)=>$(id).textContent=t;
@@ -99,7 +134,8 @@ function bytes(base){
  for(let i=0;i<data.length;i++)data[i]=binary.charCodeAt(i);
  return data
 }
-let cat,f,idx=0,busy=false,scaled=false,zoom=1,cx=.5,cy=.5,drag=null,point=null,world=false;
+let cat,f,idx=0,busy=false,scaled=false,zoom=1,cx=.5,cy=.5,drag=null,point=null,world=false,confidence=false;
+const cloudViewer=window.priorCloud({$,api,bytes,getFrame:()=>f});
 const maps=['Photograph','MoGe-3 depth','Camera normals','Projected LiDAR','Depth error','Cross-view support'];
 const panes=maps.map((label,i)=>{
  const fig=document.createElement('figure');
@@ -145,11 +181,15 @@ function showGroup(){
 }
 function paint(){
  if(!f)return;
+ const conf=confidence&&!!f.conf;
+ $('showConfidence').hidden=!f.conf;
+ $('showConfidence').textContent=conf?'Show support':'Show confidence';
+ maps[5]=conf?'Depth confidence':'Cross-view support';
  const s=f.stats,stats=scaled?s.adjusted:s.raw,r=factor(),far=Number($('far').value),lim=Number($('limit').value);
  const dl='0 m <i class="depth"></i> '+far+' m+';
  const legends=[f.w+' × '+f.h+' · training image',dl,'Camera XYZ → RGB',cat.lidar?dl:'No scan loaded',
  s.overlap?'Nearer <i class="delta"></i> Farther · ±'+lim+' cm':'No overlapping returns',
- f.peers.length?'Green · supported &nbsp; Gray · unconfirmed':'No neighbor check'];
+ conf?'Low <i class="depth"></i> High · percentile within this view':f.peers.length?'Green · supported &nbsp; Gray · unconfirmed':'No neighbor check'];
  $('raw').classList.toggle('on',!scaled);$('adjusted').classList.toggle('on',scaled);
  $('adjusted').disabled=!s.scale;$('adjusted').textContent=s.scale?(world?'Per-view ×':'LiDAR ×')+s.scale.toFixed(3):'Scale unavailable';
  $('numbers').replaceChildren();
@@ -177,6 +217,7 @@ function paint(){
    }else if(j===2&&z){
     data.data[p]=f.n[p];data.data[p+1]=f.n[p+1];data.data[p+2]=f.n[p+2];data.data[p+3]=255
    }else if(j===4&&z&&l)pixels[k]=residual[Math.max(0,Math.min(255,Math.round(127.5*(1+(z-l)*100/lim))))];
+   else if(j===5&&z&&conf)pixels[k]=depth[f.conf[k]];
    else if(j===5&&z&&f.peers.length)pixels[k]=f.n[p+3]?0xffa6db40:0xff52433a;
   }
   ctx.putImageData(data,0,0)
@@ -200,7 +241,7 @@ function draw(){
  if(x<0||x>=f.w||y<0||y>=f.h)return;
  const k=x+y*f.w,z=f.z[k]*factor(),l=f.lidar?.[k],n=Array.from(f.n.slice(4*k,4*k+3),a=>(a/127.5-1).toFixed(2));
  const m=v=>v?v.toFixed(3)+' m':'—';
- set('probe','('+x+', '+y+')  ·  '+(world?'WorldMirror':'MoGe')+' '+m(z)+'  ·  LiDAR '+m(l)+'  ·  ΔZ '+(l&&z?cm(z-l):'—')+'  ·  Normal '+(z?n.join(', '):'—')+'  ·  Zoom '+zoom.toFixed(1)+'×')
+ set('probe','('+x+', '+y+')  ·  '+(world?'WorldMirror':'MoGe')+' '+m(z)+'  ·  LiDAR '+m(l)+'  ·  ΔZ '+(l&&z?cm(z-l):'—')+'  ·  Normal '+(z?n.join(', '):'—')+(z&&f.conf?'  ·  Confidence rank '+percent(f.conf[k]/255):'')+'  ·  Zoom '+zoom.toFixed(1)+'×')
 }
 for(const {canvas} of panes){
  function pos(e){
@@ -234,10 +275,11 @@ async function go(i){
   const data=await api('frame',{index:cat.available[wanted]});
   if(wanted!==idx)return;
   const image=new Image();image.src='data:image/jpeg;base64,'+data.rgb;await image.decode();
-  const {depth,scan,normal,rgb,...meta}=data;
-  f={...meta,image,z:new Float32Array(bytes(depth).buffer),lidar:scan?new Float32Array(bytes(scan).buffer):null,n:bytes(normal)};
+  if(wanted!==idx)return;
+  const {depth,scan,normal,rgb,confidence:rank,...meta}=data;
+  f={...meta,image,z:new Float32Array(bytes(depth).buffer),lidar:scan?new Float32Array(bytes(scan).buffer):null,n:bytes(normal),conf:rank?bytes(rank):null};
   scaled=scaled&&!!f.stats.scale;point=null;$('name').value=f.name;
-  status(f.name);showGroup();paint()
+  status(f.name);showGroup();paint();cloudViewer.changed()
  }catch(e){status(e.message,true)}
  finally{busy=false;if(wanted!==idx)go(idx)}
 }
@@ -248,12 +290,13 @@ $('track').oninput=e=>{$('number').value=e.target.value};
 $('track').onchange=e=>go(Number(e.target.value)-1);
 $('name').onchange=e=>{const k=cat.names.indexOf(e.target.value);if(k>=0)go(k);else status('Choose a registered training filename.',true)};
 $('reset').onclick=()=>{zoom=1;cx=cy=.5;draw()};
+$('showConfidence').onclick=()=>{confidence=!confidence;paint()};
 $('raw').onclick=()=>{scaled=false;paint()};$('adjusted').onclick=()=>{scaled=true;paint()};
 $('far').onchange=$('limit').onchange=paint;
 document.onkeydown=e=>{
  if(/INPUT|SELECT/.test(e.target.tagName))return;
  if(e.key==='ArrowLeft')go(idx-1);if(e.key==='ArrowRight')go(idx+1);
- if(e.key.toLowerCase()==='r')$('reset').click();
+ if(e.key.toLowerCase()==='r')$($('cloud').hidden?'reset':'fit3d').click();
  if(e.key==='Escape')document.querySelector('figure.chosen button')?.click()
 };
 async function updateCatalog(){
@@ -268,7 +311,7 @@ async function updateCatalog(){
   set('progress',cat.follow?'Live · '+cat.names.length.toLocaleString()+' of '+cat.total.toLocaleString()+' ready':'');
   if(!changed)return;
   idx=Math.max(0,cat.available.indexOf(previous));
-  $('scene').hidden=false;set('scene',cat.scene);$('app').hidden=false;$('tools').hidden=false;
+  $('scene').hidden=false;set('scene',cat.scene);$('app').hidden=false;$('tools').hidden=!$('cloud').hidden;$('modes').hidden=!world;
   const strategy=({'frustum-overlap-v1':'Local overlap','global-interleave-v1':'PlanarGS interleaving','lidar-interleave-v1':'LiDAR co-visibility'})[cat.grouping]||'Joint inference';
   set('model',world?strategy+' · up to '+cat.group_size+' views':cat.model+' · single image');
   if(world){
