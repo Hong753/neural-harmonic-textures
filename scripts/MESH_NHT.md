@@ -9,17 +9,19 @@ The design draws on [OMeGa](https://hao7un.github.io/papers/omega/index.html) fo
 Run these commands from the repository root in the existing `nht-a100` environment, one terminal per process. Pass an available physical GPU as the third argument.
 
 ```bash
-bash scripts/mesh_repair.sh train orange4f 0
-bash scripts/mesh_repair.sh train orange_office 1
-bash scripts/mesh_repair.sh view orange4f 2 8096
-bash scripts/mesh_repair.sh view orange_office 3 8097
+bash scripts/mesh_repair.sh train-v2 orange4f 0
+bash scripts/mesh_repair.sh train-v2 orange_office 1
+bash scripts/mesh_repair.sh view-v2 orange4f 2 8096
+bash scripts/mesh_repair.sh view-v2 orange_office 3 8097
 ```
 
 The viewer listens on `0.0.0.0`. Supply the public host as a fifth argument if the SSH-reported address is unreachable. Open the full private link printed at launch. Select **Follow latest saved updates** in Settings. The viewer can wait for the first complete checkpoint. Use a different port if one is occupied.
 
-Under `/data/3dgs_outputs/<scene>/nht/`, the training launcher uses the original PLY recorded by `mesh_nht_wm20_120k/config.json` if available, otherwise `meshes/wm32_lidar_20mm/mesh.ply`. It uses the existing WorldMirror covis32 priors, complete plane masks where available and matching maps in `mesh_nht_wm20_120k/inputs` read-only. Missing maps are computed in the new run. The 20 mm setting is the seed fusion spacing. The 12M triangle import budget can still simplify this mesh.
+Under `/data/3dgs_outputs/<scene>/nht/`, `train-v2` starts at step zero in `mesh_nht_wm20_repair_v2_120k` with per-ray depth correction for oblique surfaces. It refuses to load or replace an existing v2 checkpoint. After an interruption, use `resume-v2` with the same scene and GPU to restore the latest v2 checkpoint. The original `train` and `view` actions still target `mesh_nht_wm20_repair120k`.
 
-The first launch starts a new optimization in `mesh_nht_wm20_repair120k`. Repeating the command restores only this run, including its pending repair queue. Original runs keep their weights and optimizer states. Use `scripts/view_disk_nht.py --output` directly to inspect an older checkpoint with the new modes.
+The launcher looks for the original fused PLY recorded in the repair or baseline config, falling back to `meshes/wm32_lidar_20mm/mesh.ply`. It copies only the untrained initial mesh and its metadata when available. The trainer verifies the source, settings and mesh checksum before reuse. It reads existing WorldMirror covis32 priors, complete plane masks where available and matching training maps. Missing maps are computed in the new run. The 20 mm fusion spacing can change during import to the 12M triangle budget.
+
+To compare proposals for a recorded training camera, use its one-based viewer number and the v2 output path. For example, run `CUDA_VISIBLE_DEVICES=2 python scripts/check_tabletop.py orange4f 2 --run /data/3dgs_outputs/orange4f/nht/mesh_nht_wm20_repair_v2_120k`.
 
 * During warmup the trainer collects geometric deficits from every sampled training camera. A high disk opacity or a low RGB error cannot veto a missing surface. A ray missing a measured foreground layer also counts when it hits a more distant triangle. These rays do not drag background triangles toward the missing object.
 * Starting at update 7,400, every 400 updates through the refinement window, the trainer revisits up to 16 training cameras. It prioritizes unvisited cameras, larger observed gaps and diverse poses. It reprojects proposed triangles into later cameras in the batch to reduce duplicate surfaces. Patches require corroboration from local LiDAR or a separated training camera. Depth edges and free-space conflicts veto candidates. Coherent local scan surfaces may fill areas with missing WorldMirror predictions.
