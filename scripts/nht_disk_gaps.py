@@ -62,7 +62,7 @@ def _select_cells(mask, limit):
 
 
 @torch.no_grad()
-def propose_gaps(data, index, frame, mesh_z, face_ids, *, max_faces=2048):
+def propose_gaps(data, index, frame, mesh_z, face_ids, *, max_faces=2048, repair=False):
     """Return new centered XYZ, local triangle indices and initial RGB.
 
     Keep each patch separate from the existing mesh. A quad must clear every
@@ -78,6 +78,8 @@ def propose_gaps(data, index, frame, mesh_z, face_ids, *, max_faces=2048):
     h, w = z.shape
     if max_faces < 2 or min(h, w) < 3:
         return empty
+    if repair:
+        return _repair(data, index, frame, mesh_z, face_ids, max_faces // 2, empty)
     valid = (z > .05) & (z < 20.) & torch.isfinite(frame["normal"]).all(-1)
     gap = ((face_ids < 0) & (mesh_z <= 0)) | (mesh_z > z + .05 + .03 * z)
     delta = (z - lidar).abs()
@@ -142,3 +144,138 @@ def propose_gaps(data, index, frame, mesh_z, face_ids, *, max_faces=2048):
     used, faces = torch.unique(tri.reshape(-1, 2, 3)[keep].reshape(-1, 3), return_inverse=True)
     rgb = frame["rgb"][y.reshape(-1)[used], x.reshape(-1)[used]]
     return xyz.reshape(-1, 3)[used].float(), faces, rgb.float()
+
+
+def _proposal_depth(frame):
+    """Recover missing prediction pixels only inside coherent scan neighborhoods."""
+    prior, scan, normals = frame["depth"], frame["lidar"], frame["normal"]
+    predicted = ((prior > .05) & (prior < 20.) & torch.isfinite(normals).all(-1)
+                 & (normals.square().sum(-1) > .5))
+    measured = (scan > .05) & (scan < 20.)
+    actual = torch.where(measured, scan, 0.)
+
+    # Require returns in *each* of the four off-center 2x2 quadrants of a 5x5
+    # window. This excludes isolated points, lines and unsupported extrapolation.
+    hit = F.max_pool2d(F.pad(measured[None].float(), (2, 2, 2, 2)), 2, 1)[0] > 0
+    inside = hit[3:, 3:] & hit[3:, :-3] & hit[:-3, 3:] & hit[:-3, :-3]
+    hi = F.max_pool2d(actual[None], 5, 1, 2)[0]
+    lo = -F.max_pool2d(torch.where(measured, -scan, -torch.inf)[None], 5, 1, 2)[0]
+    inside &= hi - lo < .012 + .008 * lo
+    total = F.avg_pool2d(actual[None], 5, 1, 2)[0]
+    count = F.avg_pool2d(measured[None].float(), 5, 1, 2)[0]
+    recovered = torch.where(measured, actual, total / count.clamp_min(.04))
+    z = torch.where(predicted, prior, torch.where(inside, recovered, 0.))
+
+    # A nearby return can support a prediction only on the same depth layer.
+    # Do not borrow a background measurement across a depth discontinuity.
+    agree = (actual - z).abs()
+    anchor = measured & (agree < .015 + .01 * z)
+    close = F.max_pool2d(torch.where(anchor, actual, 0.)[None], 3, 1, 1)[0]
+    support = anchor | (~predicted & inside) | ((close > 0) & ((z - close).abs() < .015 + .01 * z))
+    valid = (z > .05) & (~measured | (agree < .025 + .02 * z))
+    return z, valid, predicted, support
+
+
+def _patch_candidates(valid, z, foreground, stride, budget):
+    """Return nonoverlapping quads as flat image indices, coarse interiors first.
+
+    A 1-pixel leaf spans a 2x2 pixel footprint. All pixels under a larger
+    candidate must be eligible, including pixels between its corners.
+    """
+    limit = max(128, 4 * budget)
+    w = valid.shape[1]
+    low = -F.max_pool2d(-z[None], 2, 1)[0]
+    high = F.max_pool2d(z[None], 2, 1)[0]
+    leaves = (F.max_pool2d((~valid)[None].float(), 2, 1)[0] == 0)
+    leaves &= high - low < .012 + .006 * low
+    corners = torch.tensor([0, w, w + 1, 1], device=z.device)
+    blocks = []
+    while stride:
+        if stride == 1:
+            adjacent = torch.zeros_like(leaves)
+            adjacent[1:] |= leaves[:-1]
+            adjacent[:-1] |= leaves[1:]
+            adjacent[:, 1:] |= leaves[:, :-1]
+            adjacent[:, :-1] |= leaves[:, 1:]
+            cells = leaves & adjacent
+        else:
+            cells = F.max_pool2d((~leaves)[None].float(), stride, stride)[0] == 0
+            cells &= (F.max_pool2d(high[None], stride, stride)[0]
+                      + F.max_pool2d(-low[None], stride, stride)[0]) < .12
+            # Descend only into partial cells and uncovered border strips.
+            ny, nx = cells.shape
+            leaves[:ny*stride, :nx*stride].view(ny, stride, nx, stride).masked_fill_(
+                cells[:, None, :, None], False)
+        # Rank spatially coherent patches on-device. Bound the amount of
+        # geometry backprojected and checked in neighboring cameras.
+        y, x = cells.nonzero(as_tuple=True)
+        if len(x):
+            density = F.avg_pool2d(cells[None].float(), 8, 8, ceil_mode=True, divisor_override=1)[0]
+            tile = (y // 8) * density.shape[1] + x // 8
+            score = density.flatten()[tile]
+            order = torch.argsort(score, descending=True, stable=True)
+            front = foreground[y[order] * stride, x[order] * stride]
+            # Reserve space for a missing foreground layer even if blank areas
+            # of the image have more contiguous candidate cells.
+            for group in (order[front], order[~front]):
+                if len(group):
+                    ids = group[:limit]
+                    blocks.append(((y[ids] * w + x[ids])[:, None] + corners) * stride)
+        stride //= 2
+    if not blocks:
+        return corners.new_empty((0, 4))
+    # Reserve capacity for narrow structures even when large holes are present.
+    quota = max(1, budget // len(blocks))
+    return torch.cat([b[:quota] for b in blocks] + [b[quota:] for b in blocks])[:limit]
+
+
+def _repair(data, index, frame, mesh_z, face_ids, budget, empty):
+    z, valid, predicted, anchored = _proposal_depth(frame)
+    h, w = z.shape
+    K, pose = frame["K"], frame["c2w"]
+    foreground = mesh_z > z + .05 + .03 * z
+    valid &= ((face_ids < 0) & (mesh_z <= 0)) | foreground
+    if not valid.any():
+        return empty
+    # Approximate 2 cm spacing in broad gaps and recurse to one pixel on
+    # narrow silhouettes. Do not miss a hole between the coarse sample sites.
+    sample = z[::4, ::4][valid[::4, ::4]]
+    target = float(.02 * K[0, 0] / sample.median()) if sample.numel() else 2.
+    stride = 1
+    while stride < 16 and stride*2 < min(h, w) and target >= 1.5 * stride:
+        stride *= 2
+    cells = _patch_candidates(valid, z, foreground, stride, budget)
+    if not len(cells):
+        return empty
+    used, local = torch.unique(cells, return_inverse=True)
+    y, x = used // w, used % w
+    pix = torch.stack((x + .5, y + .5, torch.ones_like(x)), -1)
+    origin = pose[:3, 3]
+    xyz = ((pix @ torch.linalg.inv(K).T) * z[y, x, None]) @ pose[:3, :3].T + origin
+    has_normal = predicted[y, x]
+    n = torch.where(has_normal[:, None], frame["normal"][y, x], 0.) @ pose[:3, :3].T
+    support = anchored[y, x]
+    conflict = torch.zeros_like(support)
+    for neighbor in _neighbors(data, index, origin, xyz):
+        ok, bad = _check_view(data.frame(neighbor), xyz, n, origin)
+        support |= ok
+        conflict |= bad
+
+    tri = local[:, [[0, 1, 2], [0, 2, 3]]]
+    good = (support & ~conflict)[local].all(-1)
+    a, b, c = xyz[tri].unbind(-2)
+    cross = torch.linalg.cross(b-a, c-a)
+    norm = F.normalize(cross, dim=-1)
+    edge2 = torch.stack([(u-v).square().sum(-1) for u, v in ((a, b), (a, c), (b, c))]).amax(0)
+    good &= ((edge2 < .18**2) & (cross.norm(dim=-1) > .08 * edge2)).all(-1)
+    # Require smooth, camera-facing geometry even for LiDAR-only corners,
+    # where the predicted normal cannot provide the usual alignment check.
+    good &= ((norm[:, 0] * norm[:, 1]).sum(-1) > .8)
+    good &= ((norm * F.normalize(origin - a, dim=-1)).sum(-1) > .1).all(-1)
+    agreement = (n[tri] * norm[..., None, :]).sum(-1)
+    good &= ((agreement > .80) | ~has_normal[tri]).all(dim=(-1, -2))
+    keep = good.nonzero().flatten()[:budget]
+    if not len(keep):
+        return empty
+    chosen, faces = torch.unique(tri[keep].reshape(-1, 3), return_inverse=True)
+    return xyz[chosen].float(), faces, frame["rgb"][y[chosen], x[chosen]].float()

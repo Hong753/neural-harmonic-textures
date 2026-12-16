@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from live_preview import Preview, public_host, serve
+from nht_disk_support import ALPHA_MIN, support_masks
 from nht_live_models import Model, signature
 from nht_trajectory_dataset import RecordedCameras, _cameras, _registered_images
 from plane_review_checkpoints import _complete_archive
@@ -21,7 +22,40 @@ MODES = (
     ("clay", "Shaded mesh"),
     ("normals", "Mesh normals"),
     ("coverage", "Disk opacity"),
+    ("support", "Surface support"),
+    ("mesh_depth", "Mesh depth"),
+    ("disk_depth", "Disk depth"),
 )
+
+LEGENDS = (
+    "Surface support compares the first triangle hit with opacity-weighted disk depth.\n"
+    f"Magenta = opacity ≥{ALPHA_MIN:g} without a triangle. Black = other triangle misses.\n"
+    "Amber = disks in front of mesh. Cyan = disks behind mesh. Gray = other mesh hits.",
+    "Mesh depth and Disk depth use the same camera Z scale.\n"
+    "White ≤0.5 m · yellow 1 m · green 2 m · cyan 4 m · blue 8 m · navy ≥16 m.\n"
+    f"Black = no hit or disk opacity below {ALPHA_MIN:g}. Disk depth is an average across layers.",
+)
+
+
+def _depth_rgb(z, valid):
+    """Fixed log-depth stops keep both sides of the comparison calibrated."""
+    colors = z.new_tensor([[1., 1., 1.], [1., .85, .1], [.22, .90, .25],
+                           [.08, .85, 1.], [.18, .36, 1.], [.09, .10, .35]])
+    valid = valid & torch.isfinite(z) & (z > 0)
+    t = torch.where(valid, z, 1.).clamp(.5, 16.).log2() + 1.
+    i = t.long().clamp_max(len(colors) - 2)
+    rgb = torch.lerp(colors[i], colors[i + 1], (t - i)[..., None])
+    return torch.where(valid[..., None], rgb, 0.)
+
+
+def _support_rgb(rgb, mesh_z, ids, alpha, disk_z):
+    """Preserve appearance as gray context. No depth/opacity information comes from RGB."""
+    masks = support_masks(mesh_z, ids, alpha, disk_z)
+    gray = .2 + .65 * rgb.mean(-1)
+    result = torch.where(masks["missing"], 0., gray)[..., None]
+    for key, color in (("spill", (1., .06, .68)), ("front", (1., .67, .04)), ("behind", (.08, .90, 1.))):
+        result = torch.where(masks[key][..., None], rgb.new_tensor(color), result)
+    return result
 
 
 def _load(path, stamp):
@@ -110,13 +144,20 @@ class DiskFrame:
         model = self.model
         c2w, K = (torch.as_tensor(a, device=model.vertices.device, dtype=torch.float32)
                   for a in (pose, K))
-        if self.kind in ("texture", "coverage"):
-            rgb, alpha, _, _ = model(K, c2w, width, height)
+        if self.kind in ("texture", "coverage", "disk_depth", "support"):
+            rgb, alpha, disk_z, _ = model(K, c2w, width, height)
             if self.kind == "coverage":
                 rgb = alpha[..., None].expand(-1, -1, 3)
+            elif self.kind == "disk_depth":
+                rgb = _depth_rgb(disk_z, alpha >= ALPHA_MIN)
+            elif self.kind == "support":
+                mesh_z, _, ids = render_surface(model.vertices, model.faces, K, c2w, width, height)
+                rgb = _support_rgb(rgb, mesh_z, ids, alpha, disk_z)
         else:
-            _, normals, ids = render_surface(model.vertices, model.faces, K, c2w, width, height)
-            if self.kind == "normals":
+            mesh_z, normals, ids = render_surface(model.vertices, model.faces, K, c2w, width, height)
+            if self.kind == "mesh_depth":
+                rgb = _depth_rgb(mesh_z, ids >= 0)
+            elif self.kind == "normals":
                 rgb = normals * .5 + .5
             else:
                 # A camera-relative upper-left light reveals ridges and holes.
@@ -128,6 +169,12 @@ class DiskFrame:
 
 
 class DiskPreview(Preview):
+    def catalog(self):
+        # The shared viewer displays these in Settings and the CLI prints them on startup.
+        catalog = super().catalog()
+        catalog["notices"] = [*catalog["notices"], *LEGENDS]
+        return catalog
+
     def _restore(self, item):
         from nht_disk_model import DiskModel
         device = torch.device("cuda", self.gpu)

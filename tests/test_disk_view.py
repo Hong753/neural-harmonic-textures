@@ -46,7 +46,7 @@ def test_live_scanning(tmp_path):
     first = next(iter(models.values()))
     assert np.allclose(first.transform @ scene.cameras.camtoworlds[0], np.eye(4))
     torch.save({**checkpoint, "step": 20}, tmp_path / "final.pt")
-    assert [m.update for m in scene.scan()[0].values()] == [20] * 4 + [10] * 4
+    assert [m.update for m in scene.scan()[0].values()] == [s for s in (20, 10) for _ in view.MODES]
     torch.save({**checkpoint, "step": 20}, path)
     assert {m.path.name for m in scene.scan()[0].values()} == {"final.pt"}
 
@@ -63,6 +63,7 @@ def test_render_all_modes_with_photo(tmp_path, monkeypatch):
     monkeypatch.setattr(preview, "_restore", cpu_restore)
     catalog = preview.catalog()
     assert catalog["count"] == 2
+    assert all(note in catalog["notices"] for note in view.LEGENDS)
     frames = {}
     for mode in catalog["models"]:
         mime, content, headers = preview.render(dict(ids=[mode["id"], "gt"], index=0, offset=[0., 0., 0.],
@@ -76,5 +77,35 @@ def test_render_all_modes_with_photo(tmp_path, monkeypatch):
     assert frames["texture"].max() > 0 and frames["coverage"].max() > 0
     assert frames["clay"][48, 64].min() > 0 and frames["clay"][0, 0].max() == 0
     assert np.all(frames["normals"][48, 64] == [128, 128, 0])
+    assert np.array_equal(frames["disk_depth"][36, 64], frames["mesh_depth"][36, 64])
+    assert frames["disk_depth"][36, 64].argmax() == 1  # 2 metres maps to green.
+    assert frames["support"][0, 0].max() == 0
+    assert np.ptp(frames["support"][36, 64]) == 0
     preview.release()
     assert not preview.cache
+
+
+def test_surface_support_colors():
+    z = torch.tensor([[0., 0., 3., 3., 3.]])
+    ids = torch.tensor([[-1, -1, 4, 5, 6]])
+    alpha = torch.tensor([[.0, .9, .9, .9, .9]])
+    d = torch.tensor([[0., 2., 2., 4., 3.]])
+    color = view._support_rgb(torch.full((1, 5, 3), .4), z, ids, alpha, d)
+    expected = torch.tensor([[[0., 0., 0.], [1., .06, .68], [1., .67, .04],
+                              [.08, .90, 1.], [.46, .46, .46]]])
+    torch.testing.assert_close(color, expected)
+    invalid = torch.tensor([[float("nan"), float("inf"), 0., -1.]])
+    assert view._depth_rgb(invalid, invalid.bool()).count_nonzero() == 0
+
+
+def test_surface_support_marks_actual_disk_spill():
+    # The ray through the central pixel misses both triangles by 4 cm.
+    v = torch.tensor([[.04, -.06, 2.], [.10, 0., 2.], [.04, .06, 2.]])
+    verts = torch.cat([v, v * torch.tensor([-1., 1., 1.])])
+    model = DiskModel(verts, torch.arange(6).reshape(2, 3), torch.ones_like(verts))
+    with torch.no_grad():
+        model.shape[:, 3:5] = np.log(.06)
+        model.opacity.fill_(np.log(9.))
+    K = np.array([[400., 0., 32.5], [0., 400., 32.5], [0., 0., 1.]])
+    frame = view.DiskFrame(model, "support").render(np.eye(4), K, 65, 65)
+    assert frame[32, 32, 0] == 255 and frame[32, 32, 1] < 32 and frame[32, 32, 2] > 155

@@ -92,7 +92,7 @@ class DiskData:
     """Sorted COLMAP views, with the training-camera median as metric origin."""
 
     def __init__(self, source: Path, scene_dir: Path, cache: Path, device, max_side: int,
-                 *, joint=None, plane_dir=None):
+                 *, joint=None, plane_dir=None, reuse_inputs=None):
         self.source = Path(source).expanduser().resolve()
         scene_dir = Path(scene_dir).expanduser().resolve()
         cache = Path(cache).expanduser().resolve()
@@ -158,6 +158,12 @@ class DiskData:
         key = hashlib.sha256(json.dumps(self.identity, sort_keys=True).encode()).hexdigest()
         self.cache = cache / key[:20]
         self.cache.mkdir(parents=True, exist_ok=True)
+        self.reuse = None
+        if reuse_inputs is not None:
+            old = Path(reuse_inputs).expanduser().resolve() / key[:20]
+            if old.is_dir():
+                print(f"Reusing matching training maps read-only from {old}", flush=True)
+                self.reuse = old
 
     def camera(self, index):
         """K, camera-to-world, height, width. No image or map decoding."""
@@ -168,7 +174,7 @@ class DiskData:
                 torch.tensor(self._poses[index], device=self.device, dtype=torch.float32), h, w)
 
     def project_lidar(self, index):
-        """Z-buffer the scan. Held-out poses are used only for final diagnostics."""
+        """Z-buffer the scan. Held-out poses are used only for evaluation."""
         if self._points is None:
             xyz = _read_xyz(self.scan_path, self.cache)
             # Center in double precision before transferring scanner coordinates.
@@ -222,8 +228,11 @@ class DiskData:
         if not supervision:
             return frame
         target = self.cache / f"{index:06d}.npz"
-        if target.is_file():
-            with np.load(target, allow_pickle=False) as saved:
+        source = target
+        if self.reuse is not None and not target.is_file():
+            source = self.reuse / target.name
+        if source.is_file():
+            with np.load(source, allow_pickle=False) as saved:
                 maps = dict(saved)
         else:
             maps = self._prepare(index, target)

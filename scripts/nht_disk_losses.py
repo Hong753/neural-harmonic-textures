@@ -85,7 +85,8 @@ def _face_stats(ids, count, texture, z, scan, depth, angular, has_normal, shorta
                 geometry=add(geometry * evidence), conflict=add(conflict & evidence))
 
 
-def loss_terms(frame, rgb, alpha, disk_z, disk_normal, mesh_z, mesh_normal, face_ids, face_count):
+def loss_terms(frame, rgb, alpha, disk_z, disk_normal, mesh_z, mesh_normal, face_ids, face_count,
+               *, missing_surface=None):
     """Return unweighted scalar losses and detached per-face sums for adaptation.
 
     All depths are axial metres, all normals are camera-facing unit vectors.
@@ -102,6 +103,10 @@ def loss_terms(frame, rgb, alpha, disk_z, disk_normal, mesh_z, mesh_normal, face
     losses = {"rgb": .8 * l1.mean() + .2 * (1. - ssim(rgb, target))}
 
     valid = (face_ids >= 0) & (mesh_z > 0)
+    if missing_surface is not None:
+        # A missing foreground reveals a different surface, often a wall.
+        # Don't drag it toward the missing object or force the disk to match it.
+        valid &= ~missing_surface
     # Measured returns take precedence over predicted axial depth. Use the
     # normal and plane fit there only if they describe the measured surface.
     agrees = (scan <= 0) | ((depth - scan).abs() < .04 + .04 * scan)
@@ -126,6 +131,8 @@ def loss_terms(frame, rgb, alpha, disk_z, disk_normal, mesh_z, mesh_normal, face
     supported = torch.where(scan > 0, (mesh_z.detach() - scan).abs() < .06 + .04 * scan,
                             (depth > 0) & local)
     losses["coverage"] = _average((.98 - alpha).clamp_min(0.), valid & supported)
-    stats = _face_stats(face_ids, face_count, l1, mesh_z, scan, depth, angle, has_normal,
+    ids = face_ids if missing_surface is None else face_ids.masked_fill(missing_surface, -1)
+    stats = _face_stats(ids, face_count, l1, mesh_z, scan, depth, angle, has_normal,
                         (alpha.detach() < .8) & supported)
     return losses, stats
+

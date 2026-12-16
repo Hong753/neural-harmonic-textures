@@ -19,11 +19,14 @@ from nht_disk_gaps import propose_gaps
 from nht_disk_losses import loss_terms, ssim
 from nht_disk_model import DiskModel
 from nht_disk_refine import Evidence, refine
+from nht_disk_repair import RepairQueue, repair_batch
+from nht_disk_support import diagnostics, observed_gaps, support_loss
 from nht_disk_surface import render_surface
 from prepare_nht_plane_evidence import write_atomic
 
 
 WEIGHTS = dict(rgb=1., lidar=1., depth=.35, normal=.04, planar=.35, consistency=.15, coverage=.03)
+REPAIR_WEIGHT = .05
 
 
 def arguments(argv=None):
@@ -46,6 +49,11 @@ def arguments(argv=None):
     p.add_argument("--steps", type=int, default=120000)
     p.add_argument("--warmup", type=int, default=7000, help="Initial steps with fixed mesh vertices")
     p.add_argument("--refine-every", type=int, default=400)
+    p.add_argument("--repair-surfaces", action="store_true",
+                   help="Use training-camera gap repair, surface support loss and edge bisection")
+    p.add_argument("--repair-views", type=int, default=16, help="Cameras revisited per repair round")
+    p.add_argument("--repair-budget", type=int, default=65536, help="Maximum inserted patch faces per round")
+    p.add_argument("--reuse-inputs", type=Path, help="Read matching preprocessed inputs from another run read-only")
     p.add_argument("--save-every", type=int, default=3000)
     p.add_argument("--seed", type=int, default=37)
     p.add_argument("--resume", action="store_true", help="Continue from the last atomic checkpoint, if present")
@@ -61,13 +69,16 @@ def arguments(argv=None):
         p.error("Invalid interval, voxel spacing, image size, seed or GPU")
     if not 1 <= a.init_faces <= a.max_faces <= a.max_disks:
         p.error("Require 1 <= init-faces <= max-faces <= max-disks")
+    if a.repair_views < 1 or a.repair_budget < 2:
+        p.error("Need at least one repair camera and two patch faces")
     a.parent = a.root.expanduser().resolve() / a.scene
     if not a.source:
         a.source = Path("/data/colmap_scenes") / a.scene
         if a.scene == "orange4f" and not (a.source / "images").is_dir():
             a.source = Path("/data/gh_workspace/data/orange_4F_first_gs_input")
     a.source = a.source.expanduser().resolve()
-    a.output = (a.output or a.parent / "nht/mesh_nht120k").expanduser().resolve()
+    name = "mesh_nht_repair120k" if a.repair_surfaces else "mesh_nht120k"
+    a.output = (a.output or a.parent / "nht" / name).expanduser().resolve()
     if a.output.is_relative_to(a.source):
         p.error("Use an output folder outside the raw capture")
     return a
@@ -134,16 +145,22 @@ def log(a, **event):
 def configuration(a, data):
     keys = ("scene", "seed", "steps", "warmup", "stop_refine", "freeze", "refine_every",
             "init_faces", "max_faces", "max_disks", "voxel")
-    return dict(version=1, **{k: getattr(a, k) for k in keys}, inputs=data.identity,
-                initial_mesh=str(a.mesh.expanduser().resolve()) if a.mesh else None,
-                loss_weights=WEIGHTS, train_views=len(data.train), held_out_views=len(data.val))
+    config = dict(version=1, **{k: getattr(a, k) for k in keys}, inputs=data.identity,
+                  initial_mesh=str(a.mesh.expanduser().resolve()) if a.mesh else None,
+                  loss_weights=WEIGHTS, train_views=len(data.train), held_out_views=len(data.val))
+    if a.repair_surfaces:
+        config.update(version=2, repair_views=a.repair_views, repair_budget=a.repair_budget,
+                      repair_surfaces=True, loss_weights=dict(WEIGHTS, support=REPAIR_WEIGHT))
+    return config
 
 
-def snapshot(a, step, data, model, optimizer, evidence, paint, config):
+def snapshot(a, step, data, model, optimizer, evidence, paint, config, queue=None):
     state = dict(step=step, source=str(data.source), center=data.center.tolist(), config=config,
                  model=model.state_dict(), optimizer=optimizer.state_dict(), evidence=evidence.values,
                  paint=paint, cpu_rng=torch.get_rng_state(),
                  gpu_rng=torch.cuda.get_rng_state(data.device) if data.device.type == "cuda" else None)
+    if queue is not None:
+        state["repair_queue"] = queue.state_dict()
     target = a.output / ("final.pt" if step == a.steps else "checkpoint.pt")
     write_atomic(target, lambda f: torch.save(state, f))
     tqdm.write(f"Step {step:,} • saved {target}")
@@ -167,11 +184,12 @@ def setup(a, data, config):
         if state["gpu_rng"] is not None:
             torch.cuda.set_rng_state(state["gpu_rng"], data.device)
         print(f"Restored step {state['step']:,} from {resume}", flush=True)
-        return model, optimizer, evidence, paint, state["step"]
+        queue = RepairQueue(data, state["repair_queue"]) if a.repair_surfaces else None
+        return model, optimizer, evidence, paint, state["step"], queue
 
     arrays = initial_mesh(data, a.output, mesh=a.mesh, max_faces=a.init_faces, voxel=a.voxel)
     model = DiskModel(*(torch.as_tensor(v, device=data.device) for v in arrays))
-    return model, model.optimizer(), Evidence(model), None, 0
+    return model, model.optimizer(), Evidence(model), None, 0, RepairQueue(data) if a.repair_surfaces else None
 
 
 def geometry(model, frame):
@@ -248,6 +266,7 @@ def evaluate(a, data, model, step):
     folder.mkdir(exist_ok=True, parents=True)
     metric = None
     compare = final and (a.output / "initial_mesh.ply").is_file()
+    check_scan = torch.zeros(3, device=data.device, dtype=torch.long)
     if compare:
         from nht_disk_init import _read, _arrays
         v, f, _ = _arrays(_read(a.output / "initial_mesh.ply", data.center))
@@ -260,12 +279,19 @@ def evaluate(a, data, model, step):
     model.eval()
     for i in tqdm(indices, desc="All held-out views" if final else "Validation sample", leave=False):
         frame = data.frame(i, supervision=False)
-        rgb, alpha, _, _ = render(model, frame)
+        rgb, alpha, disk_z, _ = render(model, frame)
         gt = frame["rgb"]
         z, normal, ids = geometry(model, frame)
+        if compare or a.repair_surfaces:
+            scan = torch.from_numpy(data.project_lidar(i)).to(data.device)
+        if a.repair_surfaces:
+            # Reference only, never used for insertion or gradient updates.
+            measured = scan > 0
+            miss = (ids < 0) | (z > scan + .05 + .03 * scan)
+            close = (ids >= 0) & ((z - scan).abs() < .03)
+            check_scan += torch.stack([measured.sum(), (measured & miss).sum(), (measured & close).sum()])
         if compare:
             z0 = render_surface(*base, frame["K"], frame["c2w"], z.size(1), z.size(0))[0]
-            scan = torch.from_numpy(data.project_lidar(i)).to(data.device)
             counts[0] += scan_counts(z0, scan)
             counts[1] += scan_counts(z, scan)
         if i in sample:
@@ -276,10 +302,15 @@ def evaluate(a, data, model, step):
         mse = (gt-rgb).square().mean()
         vals = dict(psnr=-10*mse.clamp_min(1.e-12).log10(), ssim=ssim(rgb, gt),
                     mesh_pixel_fraction=(ids >= 0).float().mean(), mean_alpha=alpha.mean())
+        vals.update(diagnostics(z, ids, alpha, disk_z))
         if metric is not None:
             metric.update(rgb.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None])
         values.append(torch.stack(list(vals.values())))
     stats = dict(zip(vals.keys(), torch.stack(values).mean(0).tolist()))
+    if a.repair_surfaces:
+        total, missed, close = check_scan.tolist()
+        if total:
+            stats.update(scan_gap_fraction=missed/total, scan_within_3cm=close/total)
     if metric is not None:
         stats["lpips"] = metric.compute().item()
         stats["lpips_net"] = "vgg"
@@ -301,9 +332,17 @@ def optimize(model, optimizer, frame, evidence, step, a):
     model.schedule(optimizer, step, a.steps, a.warmup, a.freeze)
     pred = render(model, frame)
     surface = geometry(model, frame)
-    terms, stats = loss_terms(frame, *pred, *surface, len(model.faces))
+    gap = None
+    if a.repair_surfaces:
+        gap, ref = observed_gaps(surface[0], surface[2], frame["lidar"], frame["depth"])
+    terms, stats = loss_terms(frame, *pred, *surface, len(model.faces), missing_surface=gap)
     terms["binding"] = model.regularize()
     loss = sum(value * WEIGHTS.get(key, 1.) for key, value in terms.items())
+    if gap is not None:
+        terms["support"] = support_loss(surface[0], surface[2], pred[1], pred[2], gap, ref)
+        # Allow verified geometry to arrive before fully weighting spill.
+        ramp = min(1., max(0., (step - a.warmup) / (4 * a.refine_every)))
+        loss = loss + (REPAIR_WEIGHT * ramp) * terms["support"]
     loss.backward()
     torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
     optimizer.step()
@@ -316,6 +355,9 @@ def optimize(model, optimizer, frame, evidence, step, a):
         near = (z - scan).abs() < .03
         terms["lidar_within_3cm"] = ((near & (scan > 0) & (z > 0)).sum() / (scan > 0).sum().clamp_min(1))
         terms["mesh_pixel_fraction"] = (z > 0).float().mean()
+        if gap is not None:
+            terms["observed_gap_fraction"] = gap.float().mean()
+            terms.update(diagnostics(z, surface[2], pred[1], pred[2]))
         terms["loss"] = loss
     return {k: v.detach() for k, v in terms.items()}, tuple(v.detach() for v in surface)
 
@@ -323,10 +365,14 @@ def optimize(model, optimizer, frame, evidence, step, a):
 def run(a, data):
     config = configuration(a, data)
     torch.manual_seed(a.seed)
-    model, optimizer, evidence, paint, start = setup(a, data, config)
+    model, optimizer, evidence, paint, start, queue = setup(a, data, config)
     write_json(a.output / "config.json", config)
     print(f"{a.scene} | {len(data.train):,} train, {len(data.val):,} held out | "
           f"{len(model.faces):,} faces | {len(model.owner):,} disks | {a.output}", flush=True)
+    if queue is not None:
+        print(f"Surface repair on | up to {a.repair_views} training cameras and "
+              f"{a.repair_budget:,} gap triangles per round | first round at "
+              f"{a.warmup + a.refine_every:,} | conforming edge bisection", flush=True)
     epoch = -1
     n = len(data.train)
     paint_start = ((a.freeze + n - 1) // n) * n
@@ -341,16 +387,31 @@ def run(a, data):
         i = int(order[step % len(order)])
         frame = data.frame(i)
         terms, surface = optimize(model, optimizer, frame, evidence, step, a)
+        if queue is not None and step < a.stop_refine:
+            queue.observe(i, terms["observed_gap_fraction"])
         done = step + 1
         if paint_start <= step < paint_start + n:
             paint = accumulate_color(paint, model, frame, surface)
         if a.warmup < done <= a.stop_refine and (done - a.warmup) % a.refine_every == 0:
-            space = min(4096, a.max_faces - len(model.faces), a.max_disks - len(model.owner))
-            gaps = propose_gaps(data, i, frame, surface[0], surface[2], max_faces=space) if space >= 4 else None
-            changes = refine(model, optimizer, evidence, a.max_faces, a.max_disks, gaps=gaps)
+            optimizer.zero_grad(set_to_none=True)
+            space = min(a.max_faces - len(model.faces), a.max_disks - len(model.owner))
+            reserve, report = 0, {}
+            if queue is None:
+                gaps = propose_gaps(data, i, frame, surface[0], surface[2],
+                                    max_faces=min(4096, space)) if space >= 4 else None
+            else:
+                gaps, report = repair_batch(data, model, queue, a.repair_views, min(a.repair_budget, space))
+                # Reserve up to 10% of capacity for verified additions. Release
+                # it as the last remaining repair opportunities pass.
+                remaining = (a.stop_refine - done) // a.refine_every
+                reserve = min(a.max_faces // 10, remaining * a.repair_budget)
+            changes = refine(model, optimizer, evidence, a.max_faces, a.max_disks,
+                             gaps=gaps, repair=queue is not None, reserve=reserve)
+            del gaps
             evidence = Evidence(model)
-            log(a, step=done, faces=len(model.faces), disks=len(model.owner), **changes)
-            tqdm.write(f"Step {done:,} • refinement {changes}")
+            log(a, step=done, faces=len(model.faces), disks=len(model.owner), **changes, **report)
+            report.pop("repair_cameras", None)
+            tqdm.write(f"Step {done:,} • refinement {dict(changes, **report)}")
         del frame, surface
         row = torch.stack(list(terms.values()))
         if window is None:
@@ -364,7 +425,7 @@ def run(a, data):
                             scan3cm=f"{metrics['lidar_within_3cm']:.1%}", disks=len(model.owner))
             window = None
         if done == 1000 or done % a.save_every == 0 or done == a.steps:
-            snapshot(a, done, data, model, optimizer, evidence, paint, config)
+            snapshot(a, done, data, model, optimizer, evidence, paint, config, queue)
             if done < a.steps:
                 log(a, **evaluate(a, data, model, done))
     export(a, model, data, paint)
@@ -388,7 +449,7 @@ def main():
         joint = prepare_joint(a)
         check_kernels(device)
         data = DiskData(a.source, a.parent, a.output / "inputs", device, a.max_side,
-                        joint=joint, plane_dir=a.plane_dir)
+                        joint=joint, plane_dir=a.plane_dir, reuse_inputs=a.reuse_inputs)
         started = time.monotonic()
         run(a, data)
         print(f"Finished in {(time.monotonic() - started)/3600:.2f} hours • {a.output}")

@@ -77,7 +77,8 @@ def test_mesh_diagnostic_counts_holes_against_scan_coverage():
         within_3cm=.25, within_5cm=.5, mesh_in_front_over_10cm=.25)
 
 
-def test_binary_inputs_train_resume_eval_and_export(tmp_path):
+@pytest.mark.parametrize("repair", [False, True])
+def test_binary_inputs_train_resume_eval_and_export(tmp_path, repair):
     o3d = pytest.importorskip("open3d")
     from test_disk_data import capture
     source, scene, _, device = capture(tmp_path, planes=False)
@@ -97,9 +98,13 @@ def test_binary_inputs_train_resume_eval_and_export(tmp_path):
     a = trainer.arguments(["orange4f", "--steps", "12", "--warmup", "2", "--refine-every", "3",
                            "--save-every", "6", "--init-faces", "220", "--max-faces", "300",
                            "--max-disks", "400", "--voxel", ".15", "--max-side", "16",
-                           "--no-lpips", "--output", str(scene / "nht/run"), "--source", str(source)])
+                           "--no-lpips", "--output", str(scene / "nht/run"), "--source", str(source)]
+                          + (["--repair-surfaces", "--repair-views", "2"] if repair else []))
     a.output.mkdir(parents=True)
     data = DiskData(source, scene, a.output / "inputs", device, a.max_side)
+    # Both held-out cameras in the loader fixture are 2000 km away.
+    # Give one a view of the scan for the coverage metrics, leave one empty.
+    data._poses[data.val[0], 0, 3] = 0.
     expected = trainer.run(a, data)
     assert expected["views"] == 2 and expected["stage"] == "val"
     assert (a.output / "stats/val_step11.json").is_file()
@@ -121,6 +126,12 @@ def test_binary_inputs_train_resume_eval_and_export(tmp_path):
     restored = trainer.run(a, data)
     assert restored == pytest.approx(expected)
     resumed = torch.load(final, map_location="cpu", weights_only=True)
+    if repair:
+        assert "spill_fraction" in restored and "front_fraction" in restored
+        for key in ("scan_gap_fraction", "scan_within_3cm"):
+            assert 0 <= restored[key] <= 1
+        for key in ("visits", "score"):
+            torch.testing.assert_close(reference["repair_queue"][key], resumed["repair_queue"][key])
     for name, tensor in reference["model"].items():
         torch.testing.assert_close(tensor, resumed["model"][name], rtol=0., atol=0.)
     assert trainer.run(a, data) == pytest.approx(expected)

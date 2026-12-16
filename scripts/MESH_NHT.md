@@ -4,7 +4,34 @@ This experimental trainer jointly optimizes a triangle mesh and learned surface 
 
 The design draws on [OMeGa](https://hao7un.github.io/papers/omega/index.html) for mesh-bound splats and [Neural Harmonic Textures](https://arxiv.org/abs/2604.01204) for per-intersection harmonic appearance. This is an independent implementation with its own renderer, decoder, loss weights and refinement rules. It starts from raw LiDAR and requires new training. Existing Continuous checkpoints cannot initialize this representation.
 
-## A100 launch
+## WorldMirror 20 mm runs with surface repair
+
+Run these commands from the repository root in the existing `nht-a100` environment, one terminal per process. Pass an available physical GPU as the third argument.
+
+```bash
+bash scripts/mesh_repair.sh train orange4f 0
+bash scripts/mesh_repair.sh train orange_office 1
+bash scripts/mesh_repair.sh view orange4f 2 8096
+bash scripts/mesh_repair.sh view orange_office 3 8097
+```
+
+The viewer listens on `0.0.0.0`. Supply the public host as a fifth argument if the SSH-reported address is unreachable. Open the full private link printed at launch. Select **Follow latest saved updates** in Settings. The viewer can wait for the first complete checkpoint. Use a different port if one is occupied.
+
+Under `/data/3dgs_outputs/<scene>/nht/`, the training launcher uses the original PLY recorded by `mesh_nht_wm20_120k/config.json` if available, otherwise `meshes/wm32_lidar_20mm/mesh.ply`. It uses the existing WorldMirror covis32 priors, complete plane masks where available and matching maps in `mesh_nht_wm20_120k/inputs` read-only. Missing maps are computed in the new run. The 20 mm setting is the seed fusion spacing. The 12M triangle import budget can still simplify this mesh.
+
+The first launch starts a new optimization in `mesh_nht_wm20_repair120k`. Repeating the command restores only this run, including its pending repair queue. Original runs keep their weights and optimizer states. Use `scripts/view_disk_nht.py --output` directly to inspect an older checkpoint with the new modes.
+
+* During warmup the trainer collects geometric deficits from every sampled training camera. A high disk opacity or a low RGB error cannot veto a missing surface. A ray missing a measured foreground layer also counts when it hits a more distant triangle. These rays do not drag background triangles toward the missing object.
+* Starting at update 7,400, every 400 updates through the refinement window, the trainer revisits up to 16 training cameras. It prioritizes unvisited cameras, larger observed gaps and diverse poses. It reprojects proposed triangles into later cameras in the batch to reduce duplicate surfaces. Patches require corroboration from local LiDAR or a separated training camera. Depth edges and free-space conflicts veto candidates. Coherent local scan surfaces may fill areas with missing WorldMirror predictions.
+* Each round can add up to 65,536 patch triangles, subject to the 20M face and 30M disk limits. Patch insertion precedes splitting and cloning. Up to 10% of the face capacity and a matching disk allowance are reserved for later repairs, then released near the end. Compatible open edges can share vertices. High-error faces with long enough edges can bisect a shared edge together with its neighboring face. Thin or ambiguous regions can remain incomplete. Patches are not guaranteed to form a watertight surface.
+* A soft opacity and depth penalty ramps up over four refinement intervals. RGB is still rendered by the neural disks. A triangle is never inserted solely because a disk has high opacity.
+* The checkpoint at 6,000 shows warmup geometry. The first saved geometry after repair is 9,000. In `training.jsonl`, inspect `gap_faces`, `repair_views`, `contributing_views`, `seam_vertices`, `removed_faces` and `split_faces`. In repair mode each split parent produces two children.
+
+Compare **NHT RGB** with **Surface support**. Magenta means opacity at least 0.5 without a triangle. Black marks other mesh misses. Amber and cyan mean opacity-weighted disk depth in front of or behind the first mesh hit by more than the larger of 3 cm or 2% of mesh depth. Compare **Mesh depth** with **Disk depth** at the same pose. Mixed layers can also cause a mismatch.
+
+Compare `scan_gap_fraction` (lower is better) and `scan_within_3cm` (higher is better) at matching validation subsets alongside PSNR and `spill_fraction`. The former counts projected scan returns with no mesh hit or a mesh farther than the measurement by over 5 cm plus 3% of measured depth. These checks use the training scan projected into held-out cameras. They measure scan consistency, not independent geometric accuracy. Interim evaluation uses eight held-out cameras and final evaluation uses all held-out cameras.
+
+## A100 launch (original baseline)
 
 Use the fork's `experiment/orange4f-local` branch, existing `nht-a100` environment, CUDA PyTorch with Triton, SciPy, Pillow, tqdm, Open3D and torchmetrics. This path uses Triton kernels and a PyTorch decoder. It requires no gsplat or tiny-cuda-nn rebuild. The gsplat submodule supplies camera utilities. Set up the existing [WorldMirror environment](A100_ORANGE4F.md) once if the joint training priors still need inference.
 
