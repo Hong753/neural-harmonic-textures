@@ -146,6 +146,49 @@ def propose_gaps(data, index, frame, mesh_z, face_ids, *, max_faces=2048, repair
     return xyz.reshape(-1, 3)[used].float(), faces, rgb.float()
 
 
+@torch.no_grad()
+def repair_depth(frame):
+    """Evaluate each sampled local plane at the destination pixel center.
+
+    Nearest Z forms frontoparallel steps on sloping surfaces. The same
+    nearest sample still owns this pixel, including its mask and normal.
+    Never interpolate across masks, depth breaks, or missing observations.
+    """
+    z = frame["depth"]
+    h, w = z.shape
+    sh, sw = frame.get("prior_hw", (h, w))
+    if (h, w) == (sh, sw) or h < sh or w < sw:
+        return z
+    K = frame["K"]
+    nx, ny, nz = frame["normal"].unbind(-1)
+
+    def centers(src, dst):
+        # Match the original nearest-exact sampling even at half-pixel ties.
+        p = (torch.arange(src, device=z.device, dtype=z.dtype) + .5) * (dst / src)
+        nearest = F.interpolate(p[None, None], size=dst, mode="nearest-exact")[0, 0]
+        return nearest, torch.arange(dst, device=z.device, dtype=z.dtype) + .5
+
+    sx, x = centers(sw, w)
+    sy, y = centers(sh, h)
+
+    def dot(u, v):
+        ry = (v[:, None] - K[1, 2]) / K[1, 1]
+        rx = (u - K[0, 2] - K[0, 1] * ry) / K[0, 0]
+        return nx * rx + ny * ry + nz
+
+    src, dst = dot(sx, sy), dot(x, y)
+    valid = (z > .05) & (z < 20.) & (src * dst > 0) & (dst.abs() > .07)
+    valid &= nx.square() + ny.square() + nz.square() > .5
+    candidate = z * src / torch.where(valid, dst, 1.)
+    valid &= (candidate - z).abs() <= (.02 * z).clamp_max(.06)
+    valid &= (candidate > .05) & (candidate < 20.)
+    # Do not let extrapolation move a sample away from an agreeing return.
+    if "lidar" in frame:
+        scan = frame["lidar"]
+        valid &= (scan <= 0) | ((candidate - scan).abs() <= (z - scan).abs() + .01)
+    return torch.where(valid, candidate, z)
+
+
 def _proposal_depth(frame):
     """Recover missing prediction pixels only inside coherent scan neighborhoods."""
     prior, scan, normals = frame["depth"], frame["lidar"], frame["normal"]
@@ -230,6 +273,7 @@ def _patch_candidates(valid, z, foreground, stride, budget):
 
 
 def _repair(data, index, frame, mesh_z, face_ids, budget, empty):
+    frame = dict(frame, depth=repair_depth(frame))
     z, valid, predicted, anchored = _proposal_depth(frame)
     h, w = z.shape
     K, pose = frame["K"], frame["c2w"]
@@ -257,7 +301,9 @@ def _repair(data, index, frame, mesh_z, face_ids, budget, empty):
     support = anchored[y, x]
     conflict = torch.zeros_like(support)
     for neighbor in _neighbors(data, index, origin, xyz):
-        ok, bad = _check_view(data.frame(neighbor), xyz, n, origin)
+        other = data.frame(neighbor)
+        ok, bad = _check_view(dict(other, depth=repair_depth(other)), xyz, n, origin)
+        del other
         support |= ok
         conflict |= bad
 

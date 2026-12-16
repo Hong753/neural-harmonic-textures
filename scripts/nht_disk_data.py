@@ -243,6 +243,9 @@ class DiskData:
         lidar = torch.from_numpy(scan).to(self.device).float().mul_(.001)
         z, n, planes = (torch.from_numpy(maps[key]).to(self.device).float()
                         for key in ("depth", "normal", "plane"))
+        # Record the actual source grid, including on cache hits. Gap repair
+        # needs the ray on which each nearest-neighbor Z was measured.
+        frame["prior_hw"] = tuple(z.shape)
         if z.shape != (h, w):
             packed = torch.cat([z[..., None], n, planes[..., None]], dim=-1)
             up = F.interpolate(packed.permute(2, 0, 1)[None], (h, w), mode="nearest-exact")

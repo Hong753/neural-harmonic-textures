@@ -119,6 +119,10 @@ def refine(model, optimizer, evidence, max_faces, max_disks, *, gaps=None, repai
     dead = nd - kept_count
     f_left = max_faces - nf + len(remove)
     d_left = max_disks - kept_count
+    if callable(gaps):
+        # Count slots about to be released before spending any on splitting.
+        # The original topology still supplies visibility and seam vertex IDs.
+        gaps = gaps(f_left, d_left)
     if gaps is None:
         gaps = (vertices.new_empty((0, 3)), faces.new_empty((0, 3)), vertices.new_empty((0, 3)))
     gv, gf, gc = gaps[:3]

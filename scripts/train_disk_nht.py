@@ -400,7 +400,13 @@ def run(a, data):
                 gaps = propose_gaps(data, i, frame, surface[0], surface[2],
                                     max_faces=min(4096, space)) if space >= 4 else None
             else:
-                gaps, report = repair_batch(data, model, queue, a.repair_views, min(a.repair_budget, space))
+                def gaps(free_faces, free_disks):
+                    budget = min(a.repair_budget, free_faces, free_disks)
+                    patch, info = repair_batch(data, model, queue, a.repair_views, budget)
+                    report.update(info, free_faces_after_pruning=free_faces,
+                                  free_disks_after_pruning=free_disks, repair_slots=budget,
+                                  repair_depth="local_plane")
+                    return patch
                 # Reserve up to 10% of capacity for verified additions. Release
                 # it as the last remaining repair opportunities pass.
                 remaining = (a.stop_refine - done) // a.refine_every
