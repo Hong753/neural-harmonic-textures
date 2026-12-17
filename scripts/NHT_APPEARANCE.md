@@ -65,6 +65,27 @@ By default an invalid 3DGUT view is retried with separate SH evaluation and 8 ×
 
 Compare `3dgs_sh` with `3dgut_sh` to assess changing the renderer with the same SH coefficients. Use `3dgut_sh` as the closest control for `native` and `3dgs_sh` for `ewa`. The `ewa-bins` mode changes the candidate list, which can change coverage. Compare `nht_00000` with the later NHT results to measure the gain from fitting under one renderer. The controls use gsplat, the registered intrinsics and a black background. They do not reproduce external per-image exposure tables or custom shaders. The 3DGS control reads the antialiasing flag from `cfg_args` when available.
 
+## Export the two comparison videos
+
+Once the appearance fit has a numbered checkpoint, run this on a free A100 in the same environment.
+
+```bash
+python -u scripts/render_appearance_comparison.py orange_office --gpu 6
+```
+
+| Video | Upper left | Upper right | Lower left | Lower right |
+| --- | --- | --- | --- | --- |
+| `recorded.mp4` | Recorded RGB photo | Original 3DGS | NHT from 3DGS | NHT from scratch |
+| `random.mp4` | Top-down map with camera heading and trail | Original 3DGS | NHT from 3DGS | NHT from scratch |
+
+The exporter uses the exact PLY from the fit, the latest complete fitted appearance snapshot, and the latest complete independent Continuous NHT snapshot. Continuous starts from registered scene points. Each method receives the same camera pose and intrinsics after accounting for the saved coordinate transforms. All three renders use sensor resolution before downsampling to at most 1,280 pixels wide per panel.
+
+The recorded path visits every registered photo in filename order, including training views. The random path uses the existing seeded exploration path with one frame per photo. The overhead map projects original Gaussian centers below camera height and marks the novel camera in amber. It is only for orientation. For three renders across on the random path, add `--random-layout row`. Both videos play at 10 fps, or 5 min 18 s each for 3,180 frames.
+
+The command prints a versioned folder under `/data/3dgs_outputs/orange_office/nht/comparisons/appearance_3dgs/` with both MP4s, first-frame PNGs and `comparison.json`. It checks frame count, size, duration and frame rate before publishing each movie. Repeat the command with unchanged inputs to reuse finished movies.
+
+Use `--check` to list inputs without CUDA, `--preview-only` to render just the PNGs, or `--path random` to export only that path. Override automatic selection with `--scratch-run RUN_DIR` or `--transfer-update 5000`. Use `--transfer-update 0` only to inspect the unoptimized initialization.
+
 ## Inspect saved renders interactively
 
 Start the comparison viewer in a second terminal. Choose an available GPU. This example leaves GPU 7 for the trainer.

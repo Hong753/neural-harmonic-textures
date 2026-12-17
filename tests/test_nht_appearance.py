@@ -220,6 +220,48 @@ def test_appearance_preview_follows_standalone_run(scene, tmp_path):
         np.testing.assert_array_equal(model.transform, np.eye(4))
 
 
+def test_comparison_pins_fitted_transfer_and_independent_continuous(scene, tmp_path, capsys):
+    import render_appearance_comparison as movies
+    a = fit.arguments(scene)
+    ply = fit.choose_ply(a)
+    photos = fit.Photos(a, ply)
+    fit.write_json(a.output / "probe.json", photos.manifest(a, ply))
+    fit.write_json(a.output / "cfg.yml", {"appearance_renderer": "ewa-bins"})
+    write_ply(a.source, 64000)
+    transfer = a.output / "ckpts"
+    transfer.mkdir()
+    torch.save({"step": -1, "features": torch.ones(1)}, transfer / "initial.pt")
+    live = LiveScene("orange_office", tmp_path, appearance=True)
+    with pytest.raises(ValueError, match="No fitted"):
+        movies.select_models(live)
+    torch.save({"step": 249, "features": torch.ones(1)}, transfer / "ckpt_249_rank0.pt")
+    (transfer / "ckpt_999_rank0.pt").write_bytes(b"PK")
+    with pytest.raises(ValueError, match="independent"):
+        movies.select_models(live, a.output)
+
+    scratch = tmp_path / "orange_office/3dgs_finetuning/a100_nht_native120k/continuous"
+    (scratch / "ckpts").mkdir(parents=True)
+    cfg = {"deferred_opt_feature_dim": 48}
+    fit.write_json(scratch / "cfg.yml", cfg)
+    torch.save({"step": 119999, "features": torch.ones(1)}, scratch / "ckpts/ckpt_119999_rank0.pt")
+    transform = np.diag([.25, .25, .25, 1.])
+    transform[:3, 3] = [5, 2, 1]
+    meta = dict(source_scene=str(a.source), initialization="colmap_points3D",
+                lidar=dict(colmap_to_training=transform.tolist()))
+    fit.write_json(scratch / "probe.json", meta)
+    original, fitted, independent = movies.select_models(live)
+    assert original.path == ply and fitted.update == 250
+    assert independent.update == 120000 and independent.run == scratch
+    np.testing.assert_allclose(independent.transform @ photos.transform, transform, atol=1.e-9)
+    assert movies.select_models(live, transfer_update=0)[1].update == 0
+    movies.main(["orange_office", "--root", str(tmp_path), "--check"])
+    assert "ckpt_119999_rank0.pt" in capsys.readouterr().out
+    assert not (a.output.parent / "comparisons").exists()
+    fit.write_json(scratch / "probe.json", {**meta, "source_scene": "/elsewhere"})
+    with pytest.raises(ValueError, match="Different source scene"):
+        movies.select_models(live)
+
+
 def test_resume_keeps_optimizer_and_pins_ply(scene, kernels):
     a = fit.arguments(scene)
     ply = fit.choose_ply(a)
