@@ -21,6 +21,12 @@ The capture needs native images under `images/` and registered pinhole cameras i
 
 Results go to `/data/3dgs_outputs/orange_office/nht/appearance_3dgs`. Use `--output` for a separate trial. An interrupted run accepts the same command with `--resume`. It pins the original PLY even if a newer iteration appears, checks the data and settings, then continues from the latest saved Adam state. Interruptions before the first training snapshot restart from initialization. The single rolling `resume.pt` is removed after successful completion.
 
+If a run stopped during the initial 3DGUT comparison, keep the existing directory. The following command skips that optional comparison and still evaluates the original 3DGS and NHT. The trainer prints the first RGB target path as it begins optimization.
+
+```bash
+CUDA_VISIBLE_DEVICES=7 python -u scripts/train_nht_appearance.py orange_office --resume --skip-3dgut
+```
+
 ## Read the results
 
 The initial render uses the view-independent SH coefficient. The four vertices of each Gaussian share the same initial RGB phase triplet, computed as `asin(0.9 * clamp(0.5 + C0 * SH_DC, 0, 1))`. After interpolation and sine encoding these channels composite as scaled RGB on black. The initial ReLU network approximates the inverse of the final sigmoid with a linear spline. The remaining phase channels start random and initially have no effect on RGB. Higher-order SH view dependence must be learned from photos.
@@ -31,11 +37,14 @@ The run saves the initial NHT checkpoint and validation images before optimizati
 | --- | --- |
 | `probe.json` | Selected PLY, alignment, data signature and exact validation filenames |
 | `metrics.json` | Mean and per-image PSNR, SSIM and mean alpha for each method and update |
+| `3dgut_status.json` | Optional comparison status, retried filenames and diagnostic messages |
 | `renders/view_*/` | Matched full-resolution PNGs for three sampled cameras |
 | `ckpts/initial.pt` | Native unoptimized DC initialization |
 | `ckpts/ckpt_{update-1}_rank0.pt` | Native snapshots after 250, 1,000, 3,000, 5,000 and the requested final update |
 
 Validation reserves every eighth registered image in filename order. All methods use the same 16 evenly spaced validation images by default. Use `--eval-views 0` for every reserved image. The PLY alone cannot establish which photos its original trainer saw.
+
+By default an invalid 3DGUT view is retried with separate SH evaluation and 8 × 8 tiles. If any retry still fails, the trainer omits the entire 3DGUT score and continues. Only use 3DGUT previews when the status is `ok`. Invalid 3DGS and NHT renders still stop the run with a filename and the failed check.
 
 Compare `3dgs_sh` with `3dgut_sh` to assess changing the renderer with the same SH coefficients. Compare `3dgut_sh` with `nht_00000` and the later NHT results to assess appearance on the 3D ray evaluation path. The controls use gsplat, the registered intrinsics and a black background. They do not reproduce external per-image exposure tables or custom shaders. The 3DGS control reads the antialiasing flag from `cfg_args` when available.
 

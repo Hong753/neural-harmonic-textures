@@ -32,6 +32,7 @@ def arguments(argv=None):
     p.add_argument("--colmap-frame", action="store_true", help="Use raw COLMAP poses even if cameras.json exists")
     p.add_argument("--steps", type=int, default=5000, help="Use 0 to export and score only the DC initialization")
     p.add_argument("--eval-views", type=int, default=16, help="Use 0 for every eighth registered photo")
+    p.add_argument("--skip-3dgut", action="store_true", help="Skip only the optional 3DGUT + SH comparison")
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--resume", action="store_true", help="Continue the same run from the last Adam snapshot")
@@ -153,19 +154,56 @@ def write_json(path, value):
     write_atomic(path, lambda f: f.write((json.dumps(value, indent=2, allow_nan=False) + "\n").encode()))
 
 
+def _measure(image, rgb, alpha, target):
+    # Check raw values before clipping or converting to uint8. Do not change the
+    # validation set, replace bad pixels with black, or let one NaN poison a mean.
+    for channel, values in (("RGB", rgb), ("alpha", alpha)):
+        bad = ~torch.isfinite(values)
+        if bad.any():
+            raise FloatingPointError(f"{image}: {int(bad.sum())} nonfinite {channel} values")
+    coverage = float(alpha.float().mean())
+    if not np.isfinite(coverage):
+        raise FloatingPointError(f"{image}: nonfinite mean alpha")
+    if coverage <= 0.:
+        raise FloatingPointError(f"{image}: empty render (mean alpha {coverage:g})")
+    rgb = rgb.float().clamp(0, 1)
+    row = dict(image=image, psnr=float(psnr(rgb, target)), ssim=float(ssim(rgb, target)), alpha=coverage)
+    for key in ("psnr", "ssim"):
+        if not np.isfinite(row[key]):
+            raise FloatingPointError(f"{image}: nonfinite {key} with finite RGB and mean alpha {coverage:g}")
+    return rgb, row
+
+
+def _retry_gut(splats, coeffs, degree, pose, K, w, h):
+    """Use separate SH evaluation and the compact 8x8 3DGUT kernel for this view."""
+    from gsplat import spherical_harmonics
+    # Same camera-to-Gaussian directions, +0.5 bias and minimum clamp as gsplat's
+    # fused SH assembly. Keep all SH bands and the UT + 3D ray evaluation path.
+    directions = splats["means"] - pose[:3, 3]
+    colors = (spherical_harmonics(degree, directions, coeffs) + .5).clamp_min_(0.)
+    settings = dict(active_degree=None, near_plane=.01, far_plane=1.e10,
+                    tile_size=8, with_ut=True, with_eval3d=True)
+    rgb, alpha, _ = render_sh(splats, colors, pose[None], K[None], w, h, settings)
+    return rgb[0], alpha[0]
+
+
 @torch.no_grad()
-def evaluate(run, photos, model, updates, source=None):
+def evaluate(run, photos, model, updates, source=None, *, skip_3dgut=False):
     """Use identical photos, rays and RGB metrics for the SH controls and NHT."""
     device = model.features.device
     label = f"nht_{updates:05d}"
     report = {}
+    retries, failed = [], []
     for pos, i in enumerate(tqdm(photos.eval, desc=f"Validation {updates:,}", leave=False)):
         pose, K, target = frame(photos[i], device)
+        image_name = photos.cams.names[i]
         h, w = target.shape[:2]
         outputs = {}
         if source is not None:
             coeffs, degree = source
             for name, gut in (("3dgs_sh", False), ("3dgut_sh", True)):
+                if gut and skip_3dgut:
+                    continue
                 settings = dict(active_degree=degree, near_plane=.01, far_plane=1.e10, tile_size=16,
                                 rasterize_mode="antialiased" if photos.aa and not gut else "classic",
                                 with_ut=gut, with_eval3d=gut)
@@ -181,18 +219,38 @@ def evaluate(run, photos, model, updates, source=None):
             if source is not None:
                 Image.fromarray((target*255).round().byte().cpu().numpy()).save(folder / "photo.png")
         for name, (rgb, alpha) in outputs.items():
-            rgb = rgb.float().clamp(0, 1)
-            row = dict(image=photos.cams.names[i], psnr=float(psnr(rgb, target)),
-                       ssim=float(ssim(rgb, target)), alpha=float(alpha.float().mean()))
+            try:
+                rgb, row = _measure(image_name, rgb, alpha, target)
+            except FloatingPointError as error:
+                if name != "3dgut_sh":
+                    raise FloatingPointError(f"{name} | {error}") from error
+                retries.append(str(error))
+                if len(retries) == 1:
+                    tqdm.write(f"3dgut_sh | {error}. Retrying with separate SH and 8x8 tiles.")
+                try:
+                    rgb, alpha = _retry_gut(splats, coeffs, degree, pose, K, w, h)
+                    rgb, row = _measure(image_name, rgb, alpha, target)
+                except FloatingPointError as retry_error:
+                    failed.append(str(retry_error))
+                    continue
             report.setdefault(name, []).append(row)
             if save:
                 Image.fromarray((rgb*255).round().byte().cpu().numpy()).save(folder / f"{name}.png")
     path = run / "metrics.json"
     metrics = json.loads(path.read_text()) if path.exists() else {}
+    if source is not None:
+        status = "skipped" if skip_3dgut else "unavailable" if failed else "ok"
+        write_json(run / "3dgut_status.json", dict(status=status, retried=retries, failed=failed))
+        if status != "ok":
+            # Comparing a surviving subset against the full validation set would be misleading.
+            report.pop("3dgut_sh", None)
+            metrics.pop("3dgut_sh", None)
+            reason = f"{len(failed)} failed views, first: {failed[0]}" if failed else "disabled by --skip-3dgut"
+            tqdm.write(f"3dgut_sh | {status} ({reason}). Continuing with 3DGS and NHT.")
+        elif retries:
+            tqdm.write(f"3dgut_sh | Recovered all {len(retries)} retried views.")
     for name, rows in report.items():
         avg = {k: float(np.mean([r[k] for r in rows])) for k in ("psnr", "ssim", "alpha")}
-        if not np.isfinite(list(avg.values())).all() or avg["alpha"] <= 0:
-            raise ValueError(f"{name} rendered invalid or empty views. Check the PLY coordinate frame.")
         metrics[name] = {**avg, "views": rows}
         delta = avg["psnr"] - metrics["3dgs_sh"]["psnr"]
         tqdm.write(f"{name} | {len(rows)} validation views | PSNR {avg['psnr']:.3f} dB "
@@ -262,15 +320,20 @@ def train(a, photos, ply, device):
     else:
         model = Appearance(raw, dc_features(coeffs[:, 0]), shader)
         start = 0
-        evaluate(run, photos, model, 0, (coeffs, degree))
+        if a.resume:
+            print("No Adam snapshot yet. Restarting at update 0 with the original PLY and split.")
+        evaluate(run, photos, model, 0, (coeffs, degree), skip_3dgut=a.skip_3dgut)
         save(run, model, 0, a.steps, photos.signature)
     del coeffs
+    indices = order(photos.train, a.seed, start, a.steps)
     loader = torch.utils.data.DataLoader(
-        photos, batch_size=None, sampler=order(photos.train, a.seed, start, a.steps),
+        photos, batch_size=None, sampler=indices,
         pin_memory=device.type == "cuda", num_workers=a.workers)
     milestones = {250, 1000, 3000, 5000, a.steps}
     with tqdm(total=a.steps, initial=start, desc="NHT appearance", unit="view") as bar:
         for step, batch in enumerate(loader, start):
+            if step == start:
+                tqdm.write(f"RGB training target at update {step+1:,}: {photos.cams.paths[indices[0]]}")
             loss, score = model.update(*frame(batch, device), step, a.steps)
             updates = step + 1
             if updates % 10 == 0 or updates == 1:

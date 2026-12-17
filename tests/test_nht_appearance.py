@@ -257,3 +257,95 @@ def test_fixed_geometry_recovers_changed_colors(scene, kernels):
         result, _ = model.render(pose, K, 16, 16)
         assert F.l1_loss(result, target) < .5 * before
     model.checkpoint(40)
+
+
+@pytest.mark.parametrize("failure", ["recovered", "alpha", "empty", "skipped"])
+def test_retry_or_omit_only_gut_and_resume_before_first_update(scene, kernels, monkeypatch, failure):
+    opts = ["--skip-3dgut"] if failure == "skipped" else []
+    a = fit.arguments(scene + ["--resume"] + opts)
+    ply = fit.choose_ply(fit.arguments(scene))
+    photos = fit.Photos(a, ply)
+    # Mimic a crash after writing probe.json but before validation or the first Adam step.
+    fit.write_json(a.output / "probe.json", photos.manifest(a, ply))
+    assert fit.choose_ply(a) == ply
+    original = fit.render_sh
+    calls = []
+
+    def spherical_harmonics(degree, directions, coeffs):
+        assert degree == 3 and coeffs.shape == (2, 16, 3)
+        # Camera 8 has x = 1.8 in the source PLY frame.
+        torch.testing.assert_close(directions[:, 0], torch.tensor([-1.8, -1.5]))
+        return coeffs[:, 0] * app.C0
+
+    def render(splats, coeffs, poses, ks, w, h, settings):
+        gut = settings["with_ut"]
+        assert settings["with_eval3d"] == gut
+        if gut:
+            calls.append(settings["tile_size"])
+        if settings["tile_size"] == 8:
+            assert gut and settings["active_degree"] is None
+            assert coeffs.shape == (2, 3)
+            torch.testing.assert_close(coeffs[0], torch.tensor([-.6, .5, 1.]) * app.C0 + .5)
+            image = coeffs[0].expand(1, h, w, 3)
+            alpha = torch.ones(1, h, w, 1)
+            if failure == "alpha":
+                alpha[0, 0, 0] = torch.inf
+            elif failure == "empty":
+                alpha.zero_()
+            return image, alpha, {}
+        rgb, alpha, meta = original(splats, coeffs, poses, ks, w, h, settings)
+        if gut and poses[0, 0, 3] > 1.5:
+            rgb[0, 0, 0, 0] = torch.nan
+        return rgb, alpha, meta
+
+    monkeypatch.setitem(sys.modules, "gsplat", SimpleNamespace(spherical_harmonics=spherical_harmonics))
+    monkeypatch.setattr(fit, "render_sh", render)
+    # Confirm that a real decoded registered photograph reaches the optimization step.
+    inputs = []
+    original_step = app.Appearance.update
+
+    def update(self, pose, K, target, step, steps):
+        inputs.append(target[0, 0].clone())
+        return original_step(self, pose, K, target, step, steps)
+
+    monkeypatch.setattr(app.Appearance, "update", update)
+    fit.train(a, photos, ply, torch.device("cpu"))
+    expected_indices = fit.order(photos.train, a.seed, 0, a.steps)
+    torch.testing.assert_close(torch.stack(inputs),
+                               torch.tensor([[60+i, 99, 180] for i in expected_indices])/255.)
+    assert (a.output / "ckpts/ckpt_2_rank0.pt").is_file()
+    assert calls == ([] if failure == "skipped" else [16, 16, 8])
+    info = json.loads((a.output / "3dgut_status.json").read_text())
+    metrics = json.loads((a.output / "metrics.json").read_text())
+    for key in ("3dgs_sh", "nht_00000", "nht_00003"):
+        assert [v["image"] for v in metrics[key]["views"]] == ["0.png", "8.png"]
+    if failure == "skipped":
+        assert info["status"] == "skipped" and not info["retried"]
+    else:
+        assert info["retried"] == ["8.png: 1 nonfinite RGB values"]
+    if failure == "recovered":
+        assert info["status"] == "ok" and not info["failed"]
+        assert len(metrics["3dgut_sh"]["views"]) == 2
+    else:
+        assert "3dgut_sh" not in metrics
+        if failure != "skipped":
+            assert info["status"] == "unavailable" and "alpha" in info["failed"][0]
+
+
+def test_invalid_nht_is_still_fatal(scene, kernels, monkeypatch):
+    a = fit.arguments(scene)
+    ply = fit.choose_ply(a)
+    photos = fit.Photos(a, ply)
+    a.output.mkdir(parents=True)
+    original = app.Appearance.render
+
+    def bad_render(self, *args, **kwargs):
+        rgb, alpha = original(self, *args, **kwargs)
+        if kwargs.get("evaluation"):
+            rgb[0, 0, 0] = torch.inf
+        return rgb, alpha
+
+    monkeypatch.setattr(app.Appearance, "render", bad_render)
+    with pytest.raises(FloatingPointError, match="nht_00000 .*0.png: 1 nonfinite RGB"):
+        fit.train(a, photos, ply, torch.device("cpu"))
+    assert not (a.output / "complete.json").exists()
