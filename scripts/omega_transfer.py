@@ -94,8 +94,54 @@ def _load(path):
 def shader_config(checkpoint: Path, data=None) -> dict:
     """Constructor kwargs for the same DeferredShaderModule as the saved teacher."""
     if data is not None:
-        _scene_frame(_probe(checkpoint), data)
+        meta = _probe(checkpoint)
+        _scene_frame(meta, data)
+        verification = ("all validation filenames" if "validation_all_images" in meta else
+                        f"legacy manifest, {len(meta['train_sample_images'])} training and "
+                        f"{len(meta['validation_images'])} validation samples")
+        print(f"Continuous split verified against {verification} "
+              f"({len(data.train):,} train / {len(data.val):,} held out)", flush=True)
     return dict(_load(checkpoint)["deferred_module_config"])
+
+
+def _check_split(meta, data):
+    """Match both generations of the native 120k Continuous probe.json."""
+    val = list(range(0, len(data.names), 8))
+    train = [i for i in range(len(data.names)) if i % 8]
+    if list(data.val) != val or list(data.train) != train:
+        raise ValueError("Expected every eighth sorted COLMAP image held out from index 0")
+    for key, count in (("train_views", len(train)), ("final_validation_views", len(val))):
+        if meta.get(key) != count:
+            raise ValueError(f"Continuous {key} is {meta.get(key)!r}, current capture has {count}")
+
+    def check_names(key, expected):
+        saved = meta.get(key)
+        if not isinstance(saved, list) or len(saved) != len(expected):
+            raise ValueError(f"Expected {len(expected)} filenames in Continuous {key}")
+        for pos, (old, new) in enumerate(zip(saved, expected)):
+            if old != new:
+                raise ValueError(f"Continuous {key}[{pos}] is {old!r}, current capture gives {new!r}")
+
+    if "validation_all_images" in meta:
+        check_names("validation_all_images", [data.names[i] for i in val])
+        return
+
+    # The first A100 trainer (8dae5be) saved indices into the validation
+    # subset, not indices into the full COLMAP list. Both samples used the
+    # same eval_views count, clipped independently to the split lengths.
+    indices = meta.get("validation_indices")
+    seen = meta.get("train_sample_images")
+    if (not isinstance(indices, list) or not indices or len(indices) > len(val)
+            or any(type(i) is not int for i in indices)
+            or not isinstance(seen, list) or not seen or len(seen) > len(train)):
+        raise ValueError("Legacy Continuous split needs validation_indices and train_sample_images")
+    count = max(len(indices), len(seen))
+    expected = np.linspace(0, len(val) - 1, min(count, len(val)), dtype=int).tolist()
+    if indices != expected:
+        raise ValueError("Legacy Continuous validation_indices differ from the original sample")
+    check_names("validation_images", [data.names[val[i]] for i in indices])
+    selected = np.linspace(0, len(train) - 1, min(count, len(train)), dtype=int)
+    check_names("train_sample_images", [data.names[train[i]] for i in selected])
 
 
 def _scene_frame(meta, data):
@@ -105,12 +151,7 @@ def _scene_frame(meta, data):
     lidar = meta["lidar"]
     if hasattr(data, "scan_path") and Path(lidar["path"]).resolve() != data.scan_path.resolve():
         raise ValueError("Checkpoint and mesh use different points3D files")
-    val = list(range(0, len(data.names), 8))
-    train = [i for i in range(len(data.names)) if i % 8]
-    if (list(data.val) != val or list(data.train) != train or
-            meta.get("train_views") != len(train) or meta.get("final_validation_views") != len(val) or
-            meta.get("validation_all_images") != [data.names[i] for i in val]):
-        raise ValueError("Continuous training/validation split does not match this capture")
+    _check_split(meta, data)
     T = np.asarray(lidar.get("colmap_to_training"), dtype=np.float64)
     if T.shape != (4, 4) or not np.isfinite(T).all() or not np.allclose(T[3], [0, 0, 0, 1]):
         raise ValueError("Missing or invalid COLMAP to NHT camera transform")

@@ -63,6 +63,50 @@ def write_run(run, meta, state, step=119999):
     return path
 
 
+@pytest.mark.parametrize("scene,total,ntrain,nval,indices,train_rows", [
+    ("orange4f", 3539, 3096, 443,
+     [0, 29, 58, 88, 117, 147, 176, 206, 235, 265, 294, 324, 353, 383, 412, 442],
+     [1, 236, 471, 708, 943, 1179, 1415, 1651, 1886, 2123, 2358, 2594, 2830, 3066, 3301, 3538]),
+    ("orange_office", 3180, 2782, 398,
+     [0, 26, 52, 79, 105, 132, 158, 185, 211, 238, 264, 291, 317, 344, 370, 397],
+     [1, 212, 423, 636, 847, 1060, 1271, 1483, 1695, 1907, 2119, 2331, 2542, 2755, 2966, 3179]),
+])
+def test_legacy_a100_split(tmp_path, scene, total, ntrain, nval, indices, train_rows):
+    data, model, meta, state = fixture(tmp_path)
+    data.names = [f"{i:05d}.jpg" for i in range(total)]
+    data.val = list(range(0, total, 8))
+    data.train = [i for i in range(total) if i % 8]
+    del meta["validation_all_images"]
+    meta.update(train_views=ntrain, original_train_views=ntrain, final_validation_views=nval,
+                validation_indices=indices, validation_images=[data.names[8*i] for i in indices],
+                train_sample_images=[data.names[i] for i in train_rows])
+    path = write_run(tmp_path/scene/"continuous", meta, state)
+    assert transfer.shader_config(path, data) == state["deferred_module_config"]
+    assert transfer.initialize(model, path, data)["matched"] == 1
+
+
+@pytest.mark.parametrize("bad", [
+    {"validation_images": ["1.png", "8.png"]},
+    {"validation_indices": [0, 8]},
+    {"validation_indices": [False, 1]},
+    {"validation_images": []},
+    {"train_sample_images": ["0.png", "7.png"]},
+    {"train_sample_images": None},
+    {"final_validation_views": 16},
+    {"train_views": 6},
+    {"validation_all_images": []},
+    {"validation_all_images": ["8.png", "0.png"]},
+])
+def test_mismatched_splits_never_fall_back_to_counts(tmp_path, bad):
+    data, _, meta, _ = fixture(tmp_path)
+    del meta["validation_all_images"]
+    meta.update(validation_images=["0.png", "8.png"], validation_indices=[0, 1],
+                train_sample_images=["1.png", "7.png"])
+    transfer._scene_frame(meta, data)
+    with pytest.raises(ValueError, match=next(iter(bad))):
+        transfer._scene_frame({**meta, **bad}, data)
+
+
 def test_discovery_filters_partial_and_planar_and_honors_override(tmp_path):
     _, _, meta, state = fixture(tmp_path)
     scene = tmp_path / "orange4f"
