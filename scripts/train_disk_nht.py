@@ -217,7 +217,7 @@ def accumulate_color(paint, model, frame, surface):
     y, x = y.clamp(0, z.size(0)-1), x.clamp(0, z.size(1)-1)
     use &= (ids[y, x] >= 0) & ((z[y, x] - p[:, 2]).abs() < .01 + .003*p[:, 2])
     scan = frame["lidar"][y, x]
-    prior = torch.where(scan > 0, scan, frame["depth"][y, x])
+    prior = torch.where(scan > 0, scan, frame["depth"][y, x]) if "depth" in frame else scan
     use &= (prior == 0) | ((prior - p[:, 2]).abs() < .06 + .04*p[:, 2])
     facing = -(n[y, x]*torch.nn.functional.normalize(p, dim=-1)).sum(1)
     weight = torch.where(use, facing.clamp_min(0.).square() / p[:, 2].clamp_min(.5), 0.)
@@ -258,7 +258,8 @@ def scan_summary(totals):
 
 
 @torch.no_grad()
-def evaluate(a, data, model, step):
+def evaluate(a, data, model, step, *, scan_metrics=False):
+    scan_metrics = scan_metrics or getattr(a, "repair_surfaces", False)
     final = step == a.steps
     sample = [data.val[i] for i in np.linspace(0, len(data.val)-1, min(8, len(data.val)), dtype=int)]
     indices = data.val if final else sample
@@ -282,9 +283,9 @@ def evaluate(a, data, model, step):
         rgb, alpha, disk_z, _ = render(model, frame)
         gt = frame["rgb"]
         z, normal, ids = geometry(model, frame)
-        if compare or a.repair_surfaces:
+        if compare or scan_metrics:
             scan = torch.from_numpy(data.project_lidar(i)).to(data.device)
-        if a.repair_surfaces:
+        if scan_metrics:
             # Reference only, never used for insertion or gradient updates.
             measured = scan > 0
             miss = (ids < 0) | (z > scan + .05 + .03 * scan)
@@ -307,7 +308,7 @@ def evaluate(a, data, model, step):
             metric.update(rgb.permute(2, 0, 1)[None], gt.permute(2, 0, 1)[None])
         values.append(torch.stack(list(vals.values())))
     stats = dict(zip(vals.keys(), torch.stack(values).mean(0).tolist()))
-    if a.repair_surfaces:
+    if scan_metrics:
         total, missed, close = check_scan.tolist()
         if total:
             stats.update(scan_gap_fraction=missed/total, scan_within_3cm=close/total)
@@ -322,7 +323,8 @@ def evaluate(a, data, model, step):
     model.train()
     stage = "val" if final else "val_subset"
     stats.update(step=step, stage=stage, views=len(indices), triangles=len(model.faces), disks=len(model.owner))
-    write_json(a.output / "stats" / f"{stage}_step{step-1}.json", stats)
+    filename = f"{stage}_step{step-1}.json" if step else "val_initial.json"
+    write_json(a.output / "stats" / filename, stats)
     tqdm.write(json.dumps(stats))
     return stats
 

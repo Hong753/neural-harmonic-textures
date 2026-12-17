@@ -1,6 +1,6 @@
 """Perspective-correct Gaussian disks with per-hit Neural Harmonic Textures.
 
-Geometry, opacity, and all 3 x 8 phase anchors are differentiable. Camera
+Geometry, opacity, and all three phase anchors are differentiable. Camera
 intrinsics, tile assignment, clipping and center-depth order are fixed for
 each forward/backward pair. Pixels use OpenCV rays with centers at i+0.5.
 """
@@ -129,12 +129,13 @@ class _Raster(torch.autograd.Function):
             from .nht_disk_kernels import disk_kernel
         else:
             from nht_disk_kernels import disk_kernel
-        image = geometry.new_empty((height, width, 21))
+        channels = features.shape[-1]
+        image = geometry.new_empty((height, width, 2 * channels + 5))
         grid = (((width + _TILE - 1) // _TILE) * ((height + _TILE - 1) // _TILE),)
         with torch.cuda.device_of(geometry):
             disk_kernel[grid](geometry, features, opacity, K, offsets, ids, image,
                               None, None, None, None, width, height, _TILE, _coarse(width, height), _RADIUS,
-                              False, num_warps=2)
+                              False, channels, num_warps=4 if channels == 12 else 2)
         ctx.save_for_backward(geometry, features, opacity, K, offsets, ids, image)
         ctx.kernel, ctx.grid = disk_kernel, grid
         return image
@@ -148,23 +149,23 @@ class _Raster(torch.autograd.Function):
             ctx.kernel[ctx.grid](
                 geometry, features, opacity, K, offsets, ids, image,
                 grad_image.contiguous(), gg, gf, ga, width, height, _TILE, _coarse(width, height), _RADIUS,
-                True, num_warps=2)
+                True, features.shape[-1], num_warps=2)
         return gg, gf, ga, None, None, None, None, None
 
 
 def rasterize(centers, axis_u, axis_v, features, opacity, K, width, height, *, backend="auto"):
     """Render pre-culled camera-space disks with one-sigma tangent axes.
 
-    Inputs are N x 3 centers and axes, N x 3 x 8 phase features (origin, +U,
-    +V), N opacity probabilities and 3 x 3 pinhole intrinsics. Outputs are
-    H x W x 16 (sin then cos), H x W alpha, H x W axial depth and H x W x 3
+    Inputs are N x 3 centers and axes, N x 3 x C phase features (origin, +U,
+    +V) with C=8 or 12, N opacity probabilities and 3 x 3 pinhole intrinsics.
+    Outputs are H x W x 2C (sin then cos), H x W alpha, H x W axial depth and H x W x 3
     camera-facing normals. All are unnormalized visibility-weighted sums.
     """
     n = len(centers)
     if (centers.shape != (n, 3) or axis_u.shape != centers.shape or axis_v.shape != centers.shape
-            or features.shape != (n, 3, 8) or opacity.numel() != n or K.shape != (3, 3)
+            or features.shape not in ((n, 3, 8), (n, 3, 12)) or opacity.numel() != n or K.shape != (3, 3)
             or width < 1 or height < 1):
-        raise ValueError("Expected Nx3 centers and axes, Nx3x8 features, N opacities, 3x3 K and positive dimensions")
+        raise ValueError("Expected Nx3 centers and axes, Nx3x8 or Nx3x12 features, N opacities, 3x3 K and positive dimensions")
     if backend == "auto":
         backend = "triton" if centers.is_cuda else "torch"
     if backend not in ("torch", "triton"):
@@ -182,4 +183,5 @@ def rasterize(centers, axis_u, axis_v, features, opacity, K, width, height, *, b
         raise ValueError("The Triton kernel requires float32")
     offsets, ids = _tiles(geometry, K, width, height)
     image = _Raster.apply(geometry, features.contiguous(), opacity.contiguous(), K, offsets, ids, width, height)
-    return image[..., :16], image[..., 16], image[..., 17], image[..., 18:21]
+    aux = 2 * features.shape[-1]
+    return image[..., :aux], image[..., aux], image[..., aux+1], image[..., aux+2:]

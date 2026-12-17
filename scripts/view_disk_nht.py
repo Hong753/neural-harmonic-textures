@@ -107,7 +107,7 @@ class DiskScene:
 
     def scan(self):
         models, notices, steps = {}, [], set()
-        for filename in ("final.pt", "checkpoint.pt"):
+        for filename in ("final.pt", "checkpoint.pt", "initial.pt"):
             path = self.output / filename
             if not path.is_file() or path.is_symlink():
                 continue
@@ -126,6 +126,8 @@ class DiskScene:
                     continue
                 steps.add(step)
                 for priority, (kind, label) in enumerate(MODES):
+                    if filename == "initial.pt":
+                        label = f"Initial · {label}"
                     item = Model(path, self.output, kind, label, step, transform, stamp, priority, {})
                     models[item.key] = item
             except (OSError, RuntimeError, ValueError, KeyError, TypeError, pickle.UnpicklingError) as exc:
@@ -182,6 +184,11 @@ class DiskPreview(Preview):
         torch.cuda.set_device(device)
         obj = _load(item.path, item.stamp)
         print(f"GPU {self.gpu} · {item.path.name} · step {item.update:,}", flush=True)
+        if obj.get("kind") == "omega_lidar":
+            from omega_model import OmegaModel
+            model = OmegaModel.restore(obj["model"], device, obj["config"]["shader"])
+            model.shader.load_state_dict({**model.shader.state_dict(), **obj["ema"]})
+            return model.eval()
         return DiskModel.restore(obj["model"], device).eval()
 
     def renderer(self, model):

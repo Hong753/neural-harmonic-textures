@@ -7,39 +7,46 @@ import triton.language as tl
 @triton.jit
 def disk_kernel(Geo, Feat, Opacity, K, Offsets, Ids, Out, Grad, DGeo, DFeat, DOpacity,
                 W: tl.constexpr, H: tl.constexpr, TILE: tl.constexpr, BLOCK: tl.constexpr, R: tl.constexpr,
-                BACKWARD: tl.constexpr):
+                BACKWARD: tl.constexpr, C: tl.constexpr = 8):
     tile = tl.program_id(0)
     nx: tl.constexpr = (W + TILE - 1) // TILE
     idx = tl.arange(0, TILE * TILE)
-    ch = tl.arange(0, 8)
+    # Triton vector widths are powers of two. Mask the four spare lanes
+    # for C=12, including atomics, without padding the global scene tensors.
+    LANES: tl.constexpr = 8 if C == 8 else 16
+    AUX: tl.constexpr = 2 * C
+    ch = tl.arange(0, LANES)
+    active = ch < C
     x = tile % nx * TILE + idx % TILE
     y = tile // nx * TILE + idx // TILE
     ok = (x < W) & (y < H)
     rx = (x + .5 - tl.load(K + 2)) / tl.load(K)
     ry = (y + .5 - tl.load(K + 5)) / tl.load(K + 4)
-    pixel = (y * W + x) * 21
+    valid_ch = ok[:, None] & active[None, :]
+    pixel = (y * W + x) * (AUX + 5)
     harm = pixel[:, None] + ch[None, :]
+    aux = pixel + AUX
     trans = tl.full((TILE * TILE,), 1., tl.float32)
     if BACKWARD:
-        gs = tl.load(Grad + harm, ok[:, None], 0.)
-        gc = tl.load(Grad + harm + 8, ok[:, None], 0.)
-        ga = tl.load(Grad + pixel + 16, ok, 0.)
-        gz = tl.load(Grad + pixel + 17, ok, 0.)
-        gnx = tl.load(Grad + pixel + 18, ok, 0.)
-        gny = tl.load(Grad + pixel + 19, ok, 0.)
-        gnz = tl.load(Grad + pixel + 20, ok, 0.)
+        gs = tl.load(Grad + harm, valid_ch, 0.)
+        gc = tl.load(Grad + harm + C, valid_ch, 0.)
+        ga = tl.load(Grad + aux, ok, 0.)
+        gz = tl.load(Grad + aux + 1, ok, 0.)
+        gnx = tl.load(Grad + aux + 2, ok, 0.)
+        gny = tl.load(Grad + aux + 3, ok, 0.)
+        gnz = tl.load(Grad + aux + 4, ok, 0.)
         # Gradient dotted with the suffix of the composited attributes.
         # Subtracting a hit on each iteration avoids storing per-hit tensors.
-        tail = tl.sum(gs * tl.load(Out + harm, ok[:, None], 0.) +
-                      gc * tl.load(Out + harm + 8, ok[:, None], 0.), axis=1)
-        tail += ga * tl.load(Out + pixel + 16, ok, 0.)
-        tail += gz * tl.load(Out + pixel + 17, ok, 0.)
-        tail += gnx * tl.load(Out + pixel + 18, ok, 0.)
-        tail += gny * tl.load(Out + pixel + 19, ok, 0.)
-        tail += gnz * tl.load(Out + pixel + 20, ok, 0.)
+        tail = tl.sum(gs * tl.load(Out + harm, valid_ch, 0.) +
+                      gc * tl.load(Out + harm + C, valid_ch, 0.), axis=1)
+        tail += ga * tl.load(Out + aux, ok, 0.)
+        tail += gz * tl.load(Out + aux + 1, ok, 0.)
+        tail += gnx * tl.load(Out + aux + 2, ok, 0.)
+        tail += gny * tl.load(Out + aux + 3, ok, 0.)
+        tail += gnz * tl.load(Out + aux + 4, ok, 0.)
     else:
-        hs = tl.full((TILE * TILE, 8), 0., tl.float32)
-        hc = tl.full((TILE * TILE, 8), 0., tl.float32)
+        hs = tl.full((TILE * TILE, LANES), 0., tl.float32)
+        hc = tl.full((TILE * TILE, LANES), 0., tl.float32)
         alpha = tl.full((TILE * TILE,), 0., tl.float32)
         depth = tl.full((TILE * TILE,), 0., tl.float32)
         normal_x = tl.full((TILE * TILE,), 0., tl.float32)
@@ -82,10 +89,10 @@ def disk_kernel(Geo, Feat, Opacity, K, Offsets, Ids, Out, Grad, DGeo, DFeat, DOp
             raw_a = tl.load(Opacity + disk) * density
             a = tl.where(visible, tl.minimum(.99, raw_a), 0.)
             weight = trans * a
-            f = disk * 24 + ch
-            base = tl.load(Feat + f)
-            du = tl.load(Feat + f + 8) - base
-            dv = tl.load(Feat + f + 16) - base
+            f = disk * (3 * C) + ch
+            base = tl.load(Feat + f, active, 0.)
+            du = tl.load(Feat + f + C, active, 0.) - base
+            dv = tl.load(Feat + f + 2 * C, active, 0.) - base
             phi = base[None, :] + s[:, None] * du[None, :] + t[:, None] * dv[None, :]
             sn, cs = tl.sin(phi), tl.cos(phi)
             if BACKWARD:
@@ -94,9 +101,9 @@ def disk_kernel(Geo, Feat, Opacity, K, Offsets, Ids, Out, Grad, DGeo, DFeat, DOp
                 da = tl.where(visible & (raw_a <= .99), trans * dot - tail / (1. - a), 0.)
                 dphi = weight[:, None] * (gs * cs - gc * sn)
                 tl.atomic_add(DOpacity + disk, tl.sum(da * density, axis=0), sem="relaxed")
-                tl.atomic_add(DFeat + f, tl.sum((1.-s-t)[:, None] * dphi, axis=0), sem="relaxed")
-                tl.atomic_add(DFeat + f + 8, tl.sum(s[:, None] * dphi, axis=0), sem="relaxed")
-                tl.atomic_add(DFeat + f + 16, tl.sum(t[:, None] * dphi, axis=0), sem="relaxed")
+                tl.atomic_add(DFeat + f, tl.sum((1.-s-t)[:, None] * dphi, axis=0), mask=active, sem="relaxed")
+                tl.atomic_add(DFeat + f + C, tl.sum(s[:, None] * dphi, axis=0), mask=active, sem="relaxed")
+                tl.atomic_add(DFeat + f + 2 * C, tl.sum(t[:, None] * dphi, axis=0), mask=active, sem="relaxed")
                 dz = weight * gz
                 ds = tl.sum(dphi * du[None, :], axis=1) - da*a*s + dz*uz
                 dt = tl.sum(dphi * dv[None, :], axis=1) - da*a*t + dz*vz
@@ -125,10 +132,10 @@ def disk_kernel(Geo, Feat, Opacity, K, Offsets, Ids, Out, Grad, DGeo, DFeat, DOp
             big = big_end
 
     if not BACKWARD:
-        tl.store(Out + harm, hs, ok[:, None])
-        tl.store(Out + harm + 8, hc, ok[:, None])
-        tl.store(Out + pixel + 16, alpha, ok)
-        tl.store(Out + pixel + 17, depth, ok)
-        tl.store(Out + pixel + 18, normal_x, ok)
-        tl.store(Out + pixel + 19, normal_y, ok)
-        tl.store(Out + pixel + 20, normal_z, ok)
+        tl.store(Out + harm, hs, valid_ch)
+        tl.store(Out + harm + C, hc, valid_ch)
+        tl.store(Out + aux, alpha, ok)
+        tl.store(Out + aux + 1, depth, ok)
+        tl.store(Out + aux + 2, normal_x, ok)
+        tl.store(Out + aux + 3, normal_y, ok)
+        tl.store(Out + aux + 4, normal_z, ok)
