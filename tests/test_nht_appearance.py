@@ -1,5 +1,6 @@
 """CPU oracle for the initializer and a small end-to-end fixed-geometry fit."""
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -80,6 +81,9 @@ class Shader(torch.nn.Module):
         self.backbone = torch.nn.Module()
         self.backbone.params = torch.nn.Parameter(torch.randn(128*(48+2*128+16)) * .05)
         self.ray_dir_scale, self.encoded_dim = 3., 24
+
+    def forward(self, data):
+        return decode(data[..., :24], self.backbone.params), None
 
 
 def decode(encoded, params):
@@ -227,9 +231,10 @@ def test_zero_updates_saves_initial_and_never_steps(scene, kernels, monkeypatch)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires the NHT CUDA build")
-def test_native_fused_fit_and_inference(scene):
+@pytest.mark.parametrize("renderer", ["native", "ewa-bins", "ewa"])
+def test_cuda_fit_and_inference(scene, renderer):
     from nht_checkpoint_renderer import CheckpointRenderer
-    a = fit.arguments(scene)
+    a = fit.arguments(scene + ["--renderer", renderer])
     ply = fit.choose_ply(a)
     photos = fit.Photos(a, ply)
     a.output.mkdir(parents=True)
@@ -349,3 +354,103 @@ def test_invalid_nht_is_still_fatal(scene, kernels, monkeypatch):
     with pytest.raises(FloatingPointError, match="nht_00000 .*0.png: 1 nonfinite RGB"):
         fit.train(a, photos, ply, torch.device("cpu"))
     assert not (a.output / "complete.json").exists()
+
+
+@pytest.mark.parametrize("working", ["ewa-bins", "ewa", "none"])
+def test_resume_empty_native_uses_one_renderer_and_preserves_cloud(scene, kernels, monkeypatch, working):
+    a = fit.arguments(scene)
+    ply = fit.choose_ply(a)
+    photos = fit.Photos(a, ply)
+    fit.write_json(a.output / "probe.json", photos.manifest(a, ply))
+    a = fit.arguments(scene + ["--resume", "--skip-3dgut"])
+    original = app.render
+    calls = []
+
+    def simulate(g, f, shader, params, pose, K, w, h, mode, aa, stats):
+        rgb, alpha = original(g, f, shader, params, pose, K, w, h, "native")
+        if len(f) == 1:  # The original synthetic CUDA check always succeeded.
+            return rgb, alpha
+        calls.append((mode, f.requires_grad))
+        return rgb, alpha if mode == working else torch.zeros_like(alpha)
+
+    monkeypatch.setattr(app, "render", simulate)
+    monkeypatch.setattr(fit, "projection_info", lambda *args: dict(ut_tile_entries=0))
+    if working == "none":
+        with pytest.raises(FloatingPointError, match="empty or negligible"):
+            fit.train(a, photos, ply, torch.device("cpu"))
+        assert not (a.output / "ckpts/initial.pt").exists()
+        assert not (a.output / "complete.json").exists()
+        return
+    fit.train(a, photos, ply, torch.device("cpu"))
+    report = json.loads((a.output / "renderer.json").read_text())
+    assert report["selected"] == working and report["attempts"][0]["ut_tile_entries"] == 0
+    assert [v["renderer"] for v in report["attempts"]] == list(fit.MODES[:fit.MODES.index(working)+1])
+    assert {mode for mode, train in calls if train} == {working}
+    assert all(mode == working for mode, _ in calls[fit.MODES.index(working):])
+    raw, coeffs, _ = fit.load_ply(ply, "cpu")
+    checkpoint = torch.load(a.output / "ckpts/ckpt_2_rank0.pt", weights_only=True)
+    assert checkpoint["appearance_renderer"] == working
+    assert all(torch.equal(checkpoint["splats"][k], raw[k]) for k in app.FROZEN)
+    model = app.Appearance(raw, app.dc_features(coeffs[:, 0]), app.create_shader("cpu"))
+    model.renderer = working
+    fit.save(a.output, model, 1, 3, photos.signature)
+    restored, _ = fit.restore(a.output / "resume.pt", photos.signature, raw, app.create_shader("cpu"))
+    assert restored.renderer == working
+
+
+def test_empty_training_view_stops_before_optimizer(scene, kernels, monkeypatch):
+    a = fit.arguments(scene)
+    raw, coeffs, _ = fit.load_ply(fit.choose_ply(a), "cpu")
+    model = app.Appearance(raw, app.dc_features(coeffs[:, 0]), app.create_shader("cpu"))
+    original = model.render
+
+    def empty(*args):
+        rgb, alpha = original(*args)
+        return rgb, torch.zeros_like(alpha)
+
+    monkeypatch.setattr(model, "render", empty)
+    with pytest.raises(FloatingPointError, match="mean alpha 0"):
+        model.update(torch.eye(4), torch.eye(3), torch.ones(16, 16, 3), 0, 3)
+    assert not model.optimizer.state and model.features.grad is None
+
+
+@pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="CPU Triton interpreter")
+def test_ewa_fit_with_real_phase_interpolation_and_ema(scene, kernels, monkeypatch):
+    import nht_appearance_render as ar
+    a = fit.arguments(scene + ["--renderer", "ewa", "--skip-3dgut"])
+    ply = fit.choose_ply(a)
+    photos = fit.Photos(a, ply)
+    a.output.mkdir(parents=True)
+
+    def projection(g, view, K, w, h, tile, aa, compact):
+        # Reproduce the Gaussian footprints in the CPU control fixture.
+        assert tile == 8 and w == h == 16 and compact
+        uv = torch.full((2, 2), 8.)
+        conics = torch.tensor([[2./7.5**2, 0., 2./7.5**2]]).repeat(2, 1)
+        offsets = torch.tensor([[[0, 2], [4, 6]]], dtype=torch.int32)
+        ids = torch.tensor([0, 1]*4, dtype=torch.int32)
+        return offsets, ids, torch.arange(2), uv, g["means"][:, 2], conics, g["opacities"]
+
+    monkeypatch.setattr(ar, "_project", projection)
+    fit.train(a, photos, ply, torch.device("cpu"))
+    report = json.loads((a.output / "renderer.json").read_text())
+    assert report["attempts"][0]["alpha_mae_vs_3dgs"] < 1.e-6
+    state = torch.load(a.output / "ckpts/ckpt_2_rank0.pt", weights_only=True)
+    initial = torch.load(a.output / "ckpts/initial.pt", weights_only=True)
+    assert (state["splats"]["features"] != initial["splats"]["features"]).any()
+    assert not torch.equal(state["deferred_ema"]["backbone.params"], initial["deferred_ema"]["backbone.params"])
+
+    # Run the live preview's actual loader and compare its EMA output to validation.
+    import nht_checkpoint_renderer as viewer
+    module = sys.modules["gsplat.nht"]
+    monkeypatch.setattr(module, "NHTInferenceConfig", lambda **kw: kw, raising=False)
+    monkeypatch.setattr(module, "NHTInferenceRenderer", lambda *args: None, raising=False)
+    monkeypatch.setattr(viewer, "torch", SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: True), device=lambda _: torch.device("cpu"),
+        as_tensor=torch.as_tensor, load=torch.load, float16=torch.float16,
+        float32=torch.float32, uint8=torch.uint8))
+    renderer = viewer.CheckpointRenderer(a.output / "ckpts/ckpt_2_rank0.pt", load_config(a.output / "cfg.yml"))
+    rgb, alpha = renderer.render(photos.cams.camtoworlds[0], photos.cams.Ks[0], 16, 16)
+    assert alpha.mean() > 0 and renderer.uses_ema
+    with Image.open(a.output / "renders/view_00000/nht_00003.png") as image:
+        np.testing.assert_allclose(rgb, np.asarray(image), atol=2, rtol=0)

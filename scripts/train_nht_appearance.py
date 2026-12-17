@@ -13,6 +13,7 @@ import torch
 from tqdm import tqdm
 
 from nht_appearance import Appearance, FROZEN, SHADER, check_fused, create_shader, dc_features, psnr
+from nht_appearance_render import MODES, projection_info
 from nht_disk_losses import ssim
 from nht_live_alignment import align_cameras
 from nht_live_ply import is_gaussian_ply, load_ply
@@ -33,6 +34,8 @@ def arguments(argv=None):
     p.add_argument("--steps", type=int, default=5000, help="Use 0 to export and score only the DC initialization")
     p.add_argument("--eval-views", type=int, default=16, help="Use 0 for every eighth registered photo")
     p.add_argument("--skip-3dgut", action="store_true", help="Skip only the optional 3DGUT + SH comparison")
+    p.add_argument("--renderer", choices=("auto", *MODES), default="auto",
+                   help="Choose once by first-view coverage, or force native, 3DGS bins, or 3DGS footprints")
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--resume", action="store_true", help="Continue the same run from the last Adam snapshot")
@@ -188,7 +191,47 @@ def _retry_gut(splats, coeffs, degree, pose, K, w, h):
 
 
 @torch.no_grad()
-def evaluate(run, photos, model, updates, source=None, *, skip_3dgut=False):
+def _select_renderer(run, model, requested, image, pose, K, w, h, control):
+    """Use coverage alone to detect a failed projection before any optimizer updates."""
+    ref = control.reshape(h, w).float()
+    reference = float(ref.mean())
+    if not np.isfinite(reference) or reference <= 0:
+        raise FloatingPointError(f"3dgs_sh | {image}: invalid reference mean alpha {reference:g}")
+    report = dict(image=image, requested=requested, alpha_3dgs=reference, attempts=[], selected=None)
+    path = run / "renderer.json"
+    for mode in (MODES if requested == "auto" else (requested,)):
+        model.renderer = mode
+        row = dict(renderer=mode)
+        rgb, alpha = model.render(pose, K, w, h, evaluation=True, stats=row)
+        coverage = float(alpha.float().mean())
+        if not np.isfinite(coverage) or not torch.isfinite(rgb).all():
+            # Preserve the per-channel error from _measure. Never hide invalid values.
+            return rgb, alpha
+        row["alpha"] = coverage
+        report["attempts"].append(row)
+        # A tiny number of surviving dots can otherwise look like a successful
+        # recovery. Never select by validation RGB, loss, PSNR or SSIM.
+        empty = coverage <= 0 or (requested == "auto" and coverage < .01 * reference)
+        if mode == "native" and empty:
+            row.update(projection_info(model.geometry, pose, K, w, h))
+        if mode == "ewa":
+            row["alpha_mae_vs_3dgs"] = float((alpha - ref).abs().mean())
+        details = " ".join(f"{k}={v}" for k, v in row.items() if k not in ("renderer", "alpha"))
+        tqdm.write(f"Projection check | {image} | 3DGS alpha {reference:.5f} | {mode} alpha {coverage:.5f} {details}")
+        write_json(path, report)
+        if empty:
+            continue
+        if mode == "ewa" and row["alpha_mae_vs_3dgs"] > .002:
+            raise FloatingPointError(f"{image}: 3DGS footprint alpha mismatch. See {path}")
+        report["selected"] = mode
+        write_json(path, report)
+        tqdm.write(f"Using {mode} for all NHT training and validation views.")
+        return rgb, alpha
+    raise FloatingPointError(f"nht_00000 | {image}: empty or negligible coverage. See {path}")
+
+
+@torch.no_grad()
+def evaluate(run, photos, model, updates, source=None, *, skip_3dgut=False, renderer="auto"):
     """Use identical photos, rays and RGB metrics for the SH controls and NHT."""
     device = model.features.device
     label = f"nht_{updates:05d}"
@@ -211,7 +254,11 @@ def evaluate(run, photos, model, updates, source=None, *, skip_3dgut=False):
                 splats = {**model.raw, "quats": model.geometry["quats"]}
                 image, alpha, _ = render_sh(splats, coeffs, pose[None], K[None], w, h, settings)
                 outputs[name] = image[0], alpha[0]
-        outputs[label] = model.render(pose, K, w, h, evaluation=True)
+        if source is not None and pos == 0:
+            outputs[label] = _select_renderer(run, model, renderer, image_name, pose, K, w, h,
+                                              outputs["3dgs_sh"][1])
+        else:
+            outputs[label] = model.render(pose, K, w, h, evaluation=True)
         save = pos in (0, len(photos.eval)//2, len(photos.eval)-1)
         if save:
             folder = run / "renders" / f"view_{i:05d}"
@@ -252,6 +299,8 @@ def evaluate(run, photos, model, updates, source=None, *, skip_3dgut=False):
     for name, rows in report.items():
         avg = {k: float(np.mean([r[k] for r in rows])) for k in ("psnr", "ssim", "alpha")}
         metrics[name] = {**avg, "views": rows}
+        if name == label:
+            metrics[name]["renderer"] = model.renderer
         delta = avg["psnr"] - metrics["3dgs_sh"]["psnr"]
         tqdm.write(f"{name} | {len(rows)} validation views | PSNR {avg['psnr']:.3f} dB "
                    f"({delta:+.3f} vs 3DGS) | SSIM {avg['ssim']:.4f} | mean alpha {avg['alpha']:.3f}")
@@ -268,6 +317,7 @@ def save(run, model, updates, steps, signature):
     # Adam moments. Native inference checkpoints stay small and viewer-compatible.
     if 0 < updates < steps:
         state = dict(updates=updates, signature=signature, features=model.features.detach(),
+                     renderer=model.renderer, antialiasing=model.antialiasing,
                      decoder=model.shader.state_dict(), ema=model.ema, optimizer=model.optimizer.state_dict())
         write_atomic(run / "resume.pt", lambda f: torch.save(state, f))
     tqdm.write(f"Saved {updates:,} updates to {target}")
@@ -279,6 +329,8 @@ def restore(path, signature, raw, shader):
         raise ValueError("The resume file was built from a different PLY or photo set")
     shader.load_state_dict(state["decoder"])
     model = Appearance(raw, state["features"].to(raw["means"].device, copy=True), shader)
+    model.renderer = state.get("renderer", "native")
+    model.antialiasing = state.get("antialiasing", False)
     model.ema.copy_(state["ema"])
     model.optimizer.load_state_dict(state["optimizer"])
     return model, int(state["updates"])
@@ -308,21 +360,27 @@ def train(a, photos, ply, device):
     print(f"Loaded {count:,} fixed Gaussians at SH degree {degree}. Only the phases and MLP will update.")
     if not a.resume:
         write_json(probe, manifest)
-    # JSON is a subset of YAML. These fields are read by the existing live preview.
-    write_json(run / "cfg.yml", dict(data_dir=str(a.source), camera_model="pinhole", test_every=8,
-               deferred_opt_feature_dim=48, deferred_opt_center_ray_encoding=False, nht_fused=True,
-               with_ut=True, with_eval3d=True, tile_size=16, near_plane=.01, far_plane=1.e10,
-               max_steps=a.steps, position_policy="fixed", data_factor=1))
     resume = run / "resume.pt"
     if a.resume and resume.is_file():
         model, start = restore(resume, photos.signature, raw, shader)
-        print(f"Resuming after {start:,} updates")
+        if a.renderer not in ("auto", model.renderer):
+            raise ValueError(f"Resume requires the saved {model.renderer} renderer")
+        print(f"Resuming after {start:,} updates with {model.renderer}")
     else:
         model = Appearance(raw, dc_features(coeffs[:, 0]), shader)
+        model.antialiasing = photos.aa
         start = 0
         if a.resume:
             print("No Adam snapshot yet. Restarting at update 0 with the original PLY and split.")
-        evaluate(run, photos, model, 0, (coeffs, degree), skip_3dgut=a.skip_3dgut)
+        evaluate(run, photos, model, 0, (coeffs, degree), skip_3dgut=a.skip_3dgut, renderer=a.renderer)
+    # JSON is a subset of YAML. These fields are read by the existing live preview.
+    rays = model.renderer != "ewa"
+    write_json(run / "cfg.yml", dict(data_dir=str(a.source), camera_model="pinhole", test_every=8,
+               deferred_opt_feature_dim=48, deferred_opt_center_ray_encoding=False, nht_fused=rays,
+               appearance_renderer=model.renderer, with_ut=model.renderer == "native", with_eval3d=rays,
+               tile_size=16 if rays else 8, near_plane=.01, far_plane=1.e10,
+               max_steps=a.steps, position_policy="fixed", data_factor=1))
+    if start == 0:
         save(run, model, 0, a.steps, photos.signature)
     del coeffs
     indices = order(photos.train, a.seed, start, a.steps)
@@ -334,7 +392,10 @@ def train(a, photos, ply, device):
         for step, batch in enumerate(loader, start):
             if step == start:
                 tqdm.write(f"RGB training target at update {step+1:,}: {photos.cams.paths[indices[0]]}")
-            loss, score = model.update(*frame(batch, device), step, a.steps)
+            try:
+                loss, score = model.update(*frame(batch, device), step, a.steps)
+            except FloatingPointError as error:
+                raise FloatingPointError(f"{photos.cams.names[indices[step-start]]} | {error}") from error
             updates = step + 1
             if updates % 10 == 0 or updates == 1:
                 bar.set_postfix(loss=f"{loss:.4f}", train_psnr=f"{score:.2f}", refresh=False)
@@ -342,7 +403,8 @@ def train(a, photos, ply, device):
             if updates in milestones:
                 evaluate(run, photos, model, updates)
                 save(run, model, updates, a.steps, photos.signature)
-    write_json(run / "complete.json", dict(gaussians=count, updates=a.steps, input_ply=str(ply)))
+    write_json(run / "complete.json", dict(gaussians=count, updates=a.steps, input_ply=str(ply),
+                                           renderer=model.renderer))
     resume.unlink(missing_ok=True)
     print(f"Finished. Validation scores in {run / 'metrics.json'}")
 

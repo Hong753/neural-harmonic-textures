@@ -1,0 +1,32 @@
+diff --git a/examples/simple_viewer_nht.py b/examples/simple_viewer_nht.py
+--- a/examples/simple_viewer_nht.py
++++ b/examples/simple_viewer_nht.py
+@@ -141,3 +141,11 @@ def main(local_rank: int, world_rank, world_size: int, args):
+         "features": features,
+     }
++    appearance_mode = ckpt.get("appearance_renderer", "native")
++    if appearance_mode != "native":
++        import sys
++        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
++        from nht_appearance_render import render as render_appearance
++        deferred_module.requires_grad_(False)
++        geometry = dict(means=means, quats=quats, scales=scales, opacities=opacities)
++        print(f"Appearance checkpoint uses {appearance_mode} for pinhole RGB and alpha")
+     ui_state = {"use_fused": fused_ok}
+@@ -168,6 +176,13 @@ def main(local_rank: int, world_rank, world_size: int, args):
+         if use_fused:
+-            rgb_f, alpha_f, _ = fused_renderer.render(
+-                fused_splats, viewmat, K, width, height
+-            )
++            if appearance_mode != "native":
++                color, coverage = render_appearance(
++                    geometry, features, deferred_module, deferred_module.backbone.params,
++                    c2w, K, width, height, appearance_mode,
++                    ckpt.get("appearance_antialiasing", False))
++                rgb_f, alpha_f = color[None], coverage[None, ..., None]
++            else:
++                rgb_f, alpha_f, _ = fused_renderer.render(
++                    fused_splats, viewmat, K, width, height
++                )
+             render_tab_state.total_gs_count = len(means)
+             render_tab_state.rendered_gs_count = len(means)

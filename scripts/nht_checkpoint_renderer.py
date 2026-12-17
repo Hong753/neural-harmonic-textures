@@ -39,17 +39,24 @@ class CheckpointRenderer:
         if not supported:
             raise ValueError(f"The fused NHT renderer cannot use this checkpoint: {reason}")
 
-        self.renderer = NHTInferenceRenderer(shader, NHTInferenceConfig(
-            tile_size=cfg.get("tile_size", 16),
-            near_plane=cfg.get("near_plane", 0.01),
-            far_plane=cfg.get("far_plane", 1e10),
-            center_ray_mode=cfg.get("deferred_opt_center_ray_encoding", shader.center_ray_encoding),
-        ))
         raw = checkpoint["splats"]
         self.splats = {
             key: raw[key].to(self.device) for key in ("means", "quats", "scales", "opacities")
         }
         self.splats["features"] = raw["features"].to(self.device, dtype=torch.float16)
+        self.appearance_renderer = checkpoint.get("appearance_renderer", "native")
+        if self.appearance_renderer != "native":
+            from nht_appearance_render import activate
+            self.geometry = activate(self.splats)
+            self.appearance_aa = checkpoint.get("appearance_antialiasing", False)
+            self.appearance_shader = shader.requires_grad_(False)
+        else:
+            self.renderer = NHTInferenceRenderer(shader, NHTInferenceConfig(
+                tile_size=cfg.get("tile_size", 16),
+                near_plane=cfg.get("near_plane", 0.01),
+                far_plane=cfg.get("far_plane", 1e10),
+                center_ray_mode=cfg.get("deferred_opt_center_ray_encoding", shader.center_ray_encoding),
+            ))
         self.step = int(checkpoint["step"])
         self.num_gaussians = self.splats["means"].shape[0]
 
@@ -58,6 +65,13 @@ class CheckpointRenderer:
         """Return CPU RGB (H,W,3 uint8) and accumulated alpha (H,W float32)."""
         pose = torch.as_tensor(c2w, device=self.device, dtype=torch.float32)
         intrinsics = torch.as_tensor(K, device=self.device, dtype=torch.float32).contiguous()
+        if self.appearance_renderer != "native":
+            from nht_appearance_render import render
+            shader = self.appearance_shader
+            rgb, alpha = render(self.geometry, self.splats["features"], shader, shader.backbone.params,
+                                pose, intrinsics, width, height, self.appearance_renderer, self.appearance_aa)
+            image = rgb.clamp(0, 1).mul(255).to(torch.uint8)
+            return image.cpu().numpy(), alpha.float().cpu().numpy()
         rgb, alpha, _ = self.renderer.render(
             self.splats, torch.linalg.inv(pose).contiguous(), intrinsics, width, height
         )

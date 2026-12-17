@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from nht_disk_losses import ssim
+from nht_appearance_render import activate, render
 from nht_sh_control import C0
 
 
@@ -79,8 +80,9 @@ class Appearance:
 
     def __init__(self, raw, features, shader):
         self.raw = {k: raw[k].detach() for k in FROZEN}
-        self.geometry = dict(means=self.raw["means"], quats=F.normalize(self.raw["quats"], dim=-1),
-                             scales=self.raw["scales"].exp(), opacities=self.raw["opacities"].sigmoid())
+        self.geometry = activate(self.raw)
+        self.renderer = "native"
+        self.antialiasing = False
         if not torch.isfinite(self.geometry["scales"]).all() or not (self.geometry["scales"] > 0).all():
             raise ValueError("Invalid Gaussian scales after exponentiation")
         if features.shape != (len(self.raw["means"]), 48):
@@ -94,14 +96,10 @@ class Appearance:
         ], fused=features.is_cuda)
         self._versions = [t._version for t in self.raw.values()]
 
-    def render(self, pose, K, width, height, *, evaluation=False):
-        from gsplat.nht import nht_fused_render
-        return nht_fused_render(
-            **self.geometry, features=self.features.detach() if evaluation else self.features,
-            mlp_params=self.ema if evaluation else self.shader.backbone.params,
-            viewmat=torch.linalg.inv(pose).contiguous(), K=K, width=width, height=height,
-            tile_size=16, ray_dir_scale=self.shader.ray_dir_scale, center_ray_mode=False,
-            mlp_hidden_dim=128, mlp_num_layers=3, near_plane=.01, far_plane=1.e10)
+    def render(self, pose, K, width, height, *, evaluation=False, stats=None):
+        return render(self.geometry, self.features.detach() if evaluation else self.features,
+                      self.shader, self.ema if evaluation else self.shader.backbone.params,
+                      pose, K, width, height, self.renderer, self.antialiasing, stats)
 
     def update(self, pose, K, target, step, steps):
         # The same cosine decay as the native appearance schedule, with a short
@@ -110,10 +108,12 @@ class Appearance:
         self.optimizer.param_groups[0]["lr"] = .015 * decay
         self.optimizer.param_groups[1]["lr"] = .00068 * decay * min(1., .1 + step / 200.)
         h, w = target.shape[:2]
-        rgb, _ = self.render(pose, K, w, h)
+        rgb, alpha = self.render(pose, K, w, h)
         loss = .9 * F.l1_loss(rgb, target) + .1 * (1. - ssim(rgb, target))
-        if not torch.isfinite(loss):
-            raise FloatingPointError(f"Nonfinite photometric loss at update {step+1}")
+        coverage = alpha.detach().float().mean()
+        if not (torch.isfinite(loss) & torch.isfinite(coverage) & (coverage > 0)):
+            raise FloatingPointError(f"{self.renderer} at update {step+1} produced loss "
+                                     f"{float(loss.detach()):g} and mean alpha {float(coverage):g}")
         loss.backward()
         if step == 0:
             for name, p in (("features", self.features), ("decoder", self.shader.backbone.params)):
@@ -131,6 +131,7 @@ class Appearance:
         if not torch.isfinite(features).all() or not torch.isfinite(self.ema).all():
             raise FloatingPointError("Refusing to publish nonfinite NHT weights")
         return dict(step=updates - 1, splats={**self.raw, "features": features},
+                    appearance_renderer=self.renderer, appearance_antialiasing=self.antialiasing,
                     deferred_module_config=SHADER, deferred_module=self.shader.state_dict(),
                     deferred_ema={"backbone.params": self.ema})
 

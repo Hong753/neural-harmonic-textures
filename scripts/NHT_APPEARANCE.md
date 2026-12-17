@@ -24,8 +24,24 @@ Results go to `/data/3dgs_outputs/orange_office/nht/appearance_3dgs`. Use `--out
 If a run stopped during the initial 3DGUT comparison, keep the existing directory. The following command skips that optional comparison and still evaluates the original 3DGS and NHT. The trainer prints the first RGB target path as it begins optimization.
 
 ```bash
-CUDA_VISIBLE_DEVICES=7 python -u scripts/train_nht_appearance.py orange_office --resume --skip-3dgut
+CUDA_VISIBLE_DEVICES=7 python -u scripts/train_nht_appearance.py orange_office --resume --skip-3dgut --renderer auto
 ```
+
+## Recover an empty first view
+
+An empty NHT image at update zero means the appearance optimizer has no contributing Gaussians for that view. The one-splat CUDA check only tests a synthetic camera. The optional 3DGUT control and native NHT both use unscented transform (UT) projection, so disabling the control alone can leave NHT empty.
+
+The default `--renderer auto` checks the first real validation camera against standard 3DGS before fitting. It tries the following modes in order, moving on if mean alpha is below 1% of the standard 3DGS value. It never selects by photo similarity. Pass a mode explicitly to require that renderer.
+
+| Mode | How splats are selected | How opacity and texture are evaluated |
+| --- | --- | --- |
+| `native` | Native UT | Original fused NHT 3D ray evaluation |
+| `ewa-bins` | Projected 3DGS ellipses | Same fused NHT 3D ray evaluation, with the world origin translated to the eye for numerical precision |
+| `ewa` | Projected 3DGS ellipses | Standard 3DGS opacity and a spatial NHT texture evaluated under the linearized pinhole projection |
+
+The last mode is a **3DGS visibility + NHT appearance experiment**. It uses the same 48 phases, tetrahedral interpolation, sine and cosine channels, view directions and shared decoder. A Triton kernel composites the features using 3DGS pixel weights. It checks the first alpha map against the 3DGS control with a maximum mean absolute error of 0.002. Use `--renderer native` for an experiment that requires the unmodified NHT renderer. Each run uses one mode throughout, including validation, optimizer resume and pinhole RGB/alpha in both repository viewers. A saved optimizer state requires its original mode.
+
+Check `renderer.json` for first-view coverage. If native NHT fails, `ut_tile_entries` counts the Gaussian–tile pairs that survived projection. Zero means the native rasterizer had nothing to draw. A positive count with zero opacity points to the ray evaluation stage. `below_ut_scale_epsilon` counts splats in the whole cloud with an axis below the UT precision cutoff. No path inflates or optimizes the original scales. Empty training views stop before the optimizer step.
 
 ## Read the results
 
@@ -36,21 +52,22 @@ The run saves the initial NHT checkpoint and validation images before optimizati
 | Output in the run directory | Contents |
 | --- | --- |
 | `probe.json` | Selected PLY, alignment, data signature and exact validation filenames |
+| `renderer.json` | First camera, reference alpha, attempted renderers, coverage and selection |
 | `metrics.json` | Mean and per-image PSNR, SSIM and mean alpha for each method and update |
 | `3dgut_status.json` | Optional comparison status, retried filenames and diagnostic messages |
 | `renders/view_*/` | Matched full-resolution PNGs for three sampled cameras |
-| `ckpts/initial.pt` | Native unoptimized DC initialization |
-| `ckpts/ckpt_{update-1}_rank0.pt` | Native snapshots after 250, 1,000, 3,000, 5,000 and the requested final update |
+| `ckpts/initial.pt` | Unoptimized DC initialization with the selected renderer |
+| `ckpts/ckpt_{update-1}_rank0.pt` | Snapshots after 250, 1,000, 3,000, 5,000 and the requested final update |
 
 Validation reserves every eighth registered image in filename order. All methods use the same 16 evenly spaced validation images by default. Use `--eval-views 0` for every reserved image. The PLY alone cannot establish which photos its original trainer saw.
 
 By default an invalid 3DGUT view is retried with separate SH evaluation and 8 × 8 tiles. If any retry still fails, the trainer omits the entire 3DGUT score and continues. Only use 3DGUT previews when the status is `ok`. Invalid 3DGS and NHT renders still stop the run with a filename and the failed check.
 
-Compare `3dgs_sh` with `3dgut_sh` to assess changing the renderer with the same SH coefficients. Compare `3dgut_sh` with `nht_00000` and the later NHT results to assess appearance on the 3D ray evaluation path. The controls use gsplat, the registered intrinsics and a black background. They do not reproduce external per-image exposure tables or custom shaders. The 3DGS control reads the antialiasing flag from `cfg_args` when available.
+Compare `3dgs_sh` with `3dgut_sh` to assess changing the renderer with the same SH coefficients. Use `3dgut_sh` as the closest control for `native` and `3dgs_sh` for `ewa`. The `ewa-bins` mode changes the candidate list, which can change coverage. Compare `nht_00000` with the later NHT results to measure the gain from fitting under one renderer. The controls use gsplat, the registered intrinsics and a black background. They do not reproduce external per-image exposure tables or custom shaders. The 3DGS control reads the antialiasing flag from `cfg_args` when available.
 
 ## Inspect saved renders interactively
 
-From the same checkout and environment, open the initial NHT model with the native viewer.
+From the same checkout and environment, open the initial NHT model with the viewer script below. Its Python patch uses the saved appearance renderer for pinhole RGB and alpha with the default viewer settings. Unpatched upstream viewers always use their own projection. Depth, normals and non-pinhole views still use the upstream path.
 
 ```bash
 bash scripts/view.sh --gpu 3 --port 8114 \
