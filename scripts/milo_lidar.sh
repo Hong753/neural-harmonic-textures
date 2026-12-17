@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 usage() {
-  echo "Usage: bash scripts/milo_lidar.sh {train|resume|view} {orange4f|orange_office} GPU [trainer flags | PORT [PUBLIC_HOST]]" >&2
+  echo "Usage: bash scripts/milo_lidar.sh {train|resume|view|dense|resume-dense|view-dense} {orange4f|orange_office} GPU [trainer flags | PORT [PUBLIC_HOST]]" >&2
   exit 2
 }
 [[ $# -ge 3 && "$3" =~ ^[0-9]+$ ]] || usage
@@ -16,24 +16,35 @@ case "$scene" in
   orange_office) port=8101 ;;
   *) usage ;;
 esac
-output="${OUTPUT:-/data/3dgs_outputs/$scene/nht/milo_lidar_12k}"
+root="/data/3dgs_outputs/$scene/nht"
+output="${OUTPUT:-$root/milo_lidar_12k}"
+train_options=()
+view_options=()
+case "$mode" in
+  dense|resume-dense|view-dense)
+    output="${OUTPUT:-$root/milo_dense_24k}"
+    train_options=(--dense --triangulator tetgenpy)
+    view_options=(--baseline "$root/milo_lidar_12k/final.pt")
+    port=$((port + 2))
+    ;;
+esac
 echo "$scene | $mode | GPU $CUDA_VISIBLE_DEVICES | $output"
 case "$mode" in
-  train|resume)
+  train|resume|dense|resume-dense)
     source="${SOURCE:-/data/colmap_scenes/$scene}"
     if [[ -z "${SOURCE:-}" && "$scene" == orange4f && ! -d "$source/images" ]]; then
       source=/data/gh_workspace/data/orange_4F_first_gs_input
     fi
     args=(--source "$source" --output "$output")
-    if [[ "$mode" == resume ]]; then args+=(--resume); fi
+    if [[ "$mode" == resume || "$mode" == resume-dense ]]; then args+=(--resume); fi
     if [[ -n "${CONTINUOUS:-}" ]]; then args+=(--continuous "$CONTINUOUS"); fi
-    exec python -u scripts/train_milo.py "$scene" "${args[@]}" "$@"
+    exec python -u scripts/train_milo.py "$scene" "${args[@]}" "${train_options[@]}" "$@"
     ;;
-  view)
+  view|view-dense)
     [[ $# -le 2 ]] || usage
     args=(--output "$output" --bind 0.0.0.0 --port "${1:-$port}")
     if [[ -n "${2:-}" ]]; then args+=(--public-host "$2"); fi
-    exec python -u scripts/view_milo_nht.py "$scene" "${args[@]}"
+    exec python -u scripts/view_milo_nht.py "$scene" "${args[@]}" "${view_options[@]}"
     ;;
   *) usage ;;
 esac

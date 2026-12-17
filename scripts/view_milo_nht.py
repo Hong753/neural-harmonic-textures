@@ -56,10 +56,20 @@ def _metadata(path, stamp):
 
 
 class MiloScene(DiskScene):
+    def __init__(self, scene, output, source=None, baseline=None):
+        super().__init__(scene, output, source)
+        self.baseline = baseline
+
     def scan(self):
         snapshots, notices = {}, []
-        for name in ("final.pt", "checkpoint.pt", "initial.pt"):
-            path = self.output / name
+        paths = [self.output / name for name in ("final.pt", "checkpoint.pt", "initial.pt")]
+        if self.baseline and self.baseline not in paths:
+            paths.append(self.baseline)
+        for path in paths:
+            baseline = path == self.baseline and path.parent != self.output
+            if baseline and not snapshots:
+                continue  # Keep waiting for the dense job to publish its own first view.
+            name = "baseline" if baseline else path.name
             if path.is_symlink() or not path.is_file():
                 continue
             try:
@@ -73,17 +83,19 @@ class MiloScene(DiskScene):
                     self._cameras(raw)
                 if raw != self.raw:
                     raise ValueError("Snapshots reference different captures")
-                snapshots.setdefault(step, (path, stamp, transform))
+                snapshots.setdefault((not baseline, step), (path, stamp, transform))
             except (OSError, RuntimeError, ValueError, KeyError, TypeError, EOFError, pickle.UnpicklingError) as exc:
                 notices.append(f"{name} · {exc}")
         models = {}
-        for i, step in enumerate(sorted(snapshots, reverse=True)):
-            path, stamp, transform = snapshots[step]
+        for i, (current, step) in enumerate(sorted(snapshots, reverse=True)):
+            path, stamp, transform = snapshots[current, step]
             # A stable name and changing ID let the shared browser follow the
             # latest step even when starting from initial.pt before training.
             prefix = "Latest" if i == 0 else "Initial" if path.name == "initial.pt" else "Previous"
+            if not current:
+                prefix = "Baseline"
             for priority, (kind, label) in enumerate(MODES):
-                item = Model(path, self.output, prefix.lower() + "/" + kind,
+                item = Model(path, path.parent, prefix.lower() + "/" + kind,
                              f"{prefix} · {label}", step, transform, stamp, priority, {})
                 models[item.key] = item
         return models, notices
@@ -164,6 +176,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("scene", choices=PORTS)
     ap.add_argument("--output", type=Path, help="MILo run directory")
+    ap.add_argument("--baseline", type=Path, help="Reference MILo snapshot from the same capture")
     ap.add_argument("--source", type=Path, help="Override the capture directory if it moved")
     ap.add_argument("--gpu", type=int, default=0, help="CUDA ordinal among visible devices")
     ap.add_argument("--port", type=int)
@@ -175,7 +188,7 @@ def main():
     if args.gpu < 0 or not 1 <= port <= 65535:
         ap.error("Choose a nonnegative GPU ID and port 1–65535")
     output = args.output or Path("/data/3dgs_outputs") / args.scene / "nht/milo_lidar_12k"
-    scene = MiloScene(args.scene, output.expanduser().resolve(), args.source)
+    scene = MiloScene(args.scene, output.expanduser().resolve(), args.source, args.baseline)
     preview = MiloPreview(scene, args.gpu)
     data = preview.catalog()
     print(f"{scene.scene} · {scene.output}", flush=True)

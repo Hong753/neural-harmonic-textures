@@ -78,6 +78,10 @@ class MiloModel(nn.Module):
         self.register_buffer("cells", torch.empty((0, 4), device=self.base_means.device, dtype=torch.int32))
         self.register_buffer("target", self.base_means.new_empty(0))
         self.register_buffer("confidence", self.base_means.new_empty(0))
+        # Preserve the original extent of each existing pivot group as density
+        # increases. Rescaling old groups would move the learned zero surface.
+        self.register_buffer("site_factor", None)
+        self.streamed = False
         self.topology = None
 
     @property
@@ -100,6 +104,7 @@ class MiloModel(nn.Module):
                 or len(torch.unique(indices)) != len(indices)):
             raise ValueError("Expected unique nonempty pivot Gaussian indices")
         self.selected = indices
+        self.site_factor = None
         n = len(indices)
         self.displacement = nn.Parameter(self.base_means.new_zeros(n, 3))
         self.log_stretch = nn.Parameter(self.base_means.new_zeros(n, 3))
@@ -138,19 +143,27 @@ class MiloModel(nn.Module):
         quat = quaternion_product(self.inverse_quat, F.normalize(q, dim=1))
         return means, log_s.exp()/self.unit, quat
 
-    def sites(self):
-        means, scales, quat = self.metric(active=True)
+    def _box(self, means, scales, quat, factor):
         # Keep extremely thin Gaussians numerically distinct during triangulation
         # and limit long bridges near glass. This bound affects only the mesh.
-        half_axes = (scales * (3.*self.factor)).clamp(.002, .12)
+        half_axes = (scales * (3.*factor)).clamp(.002, .12)
         return surface.pivots(means, half_axes / 3., quat)
+
+    def sites(self):
+        factor = self.factor if self.site_factor is None else self.site_factor
+        return self._box(*self.metric(active=True), factor)
+
+    def candidate_sites(self, rows, factor):
+        mu = ((self.base_means[rows] - self.shift) @ self.rotation) / self.unit
+        quat = quaternion_product(self.inverse_quat, F.normalize(self.base_quats[rows], dim=1))
+        return self._box(mu, self.base_scales[rows].exp()/self.unit, quat, factor)
 
     def sdf(self):
         # Positive on the camera side. Each selected Gaussian carries 9 values.
         return torch.tanh(self.field)
 
     @torch.no_grad()
-    def fuse(self, data, views=0, *, initial=False):
+    def measurements(self, data, views, sites):
         from milo_fusion import fuse
         raw = self.splats()
 
@@ -159,7 +172,11 @@ class MiloModel(nn.Module):
             z, alpha = self.depth(K, pose, w, h, raw)
             return torch.where((alpha >= .5) & z.isfinite() & (z > 0), z, 0.)
 
-        measured, weight = fuse(*self.sites(), data, render_depth, views=views)
+        return fuse(*sites, data, render_depth, views=views)
+
+    @torch.no_grad()
+    def fuse(self, data, views=0, *, initial=False):
+        measured, weight = self.measurements(data, views, self.sites())
         if (measured.shape != self.field.shape or weight.shape != self.field.shape
                 or not torch.isfinite(measured).all() or not torch.isfinite(weight).all()
                 or not (weight > 0).any()):
@@ -187,15 +204,23 @@ class MiloModel(nn.Module):
         self.cells = surface.triangulate(xyz, backend=backend)
         if not len(self.cells):
             raise ValueError("Empty Delaunay triangulation")
-        self.topology = surface.prepare(self.cells, len(xyz))
+        if not self.streamed:
+            self.topology = surface.prepare(self.cells, len(xyz))
         print(f"Delaunay graph refreshed with {len(self.cells):,} tetrahedra", flush=True)
 
-    def mesh(self):
+    def mesh(self, camera=None):
         xyz, radii = self.sites()
-        if self.topology is None:
-            self.topology = surface.prepare(self.cells, len(xyz))
-        vertices, faces = surface.extract(xyz, self.topology, self.sdf(), radii)
-        if not len(faces):
+        if self.streamed:
+            cells, signed = self.cells, self.sdf()
+            if camera is not None:
+                from milo_cull import visible_cells
+                cells = visible_cells(xyz, cells, signed, *camera)
+            vertices, faces = surface.extract_streamed(xyz, cells, signed, radii)
+        else:
+            if self.topology is None:
+                self.topology = surface.prepare(self.cells, len(xyz))
+            vertices, faces = surface.extract(xyz, self.topology, self.sdf(), radii)
+        if not len(faces) and camera is None:
             raise RuntimeError("No crossing triangles. Inspect LiDAR and Gaussian coverage.")
         return vertices, faces
 
@@ -246,6 +271,9 @@ class MiloModel(nn.Module):
         base = {k[5:]: v.to(device, copy=True) for k, v in saved.items() if k.startswith("base_")}
         m = cls(base, shader, cfg, obj["frame"])
         m.attach(saved["selected"].to(device, copy=True))
+        m.streamed = obj.get("config", {}).get("streamed", False)
+        if "site_factor" in saved:
+            m.site_factor = m.base_means.new_empty((len(m.selected), 1))
         m.cells = saved["cells"].to(device, copy=True)
         state = {k: v for k, v in saved.items() if not k.startswith("base_") and k not in ("cells", "selected")}
         result = m.load_state_dict(state, strict=False)

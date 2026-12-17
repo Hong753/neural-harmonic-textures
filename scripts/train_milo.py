@@ -8,6 +8,7 @@ import torch
 from tqdm import tqdm
 
 from milo_losses import WEIGHTS, loss_terms
+from milo_growth import grow, rebuild
 from milo_model import MiloModel, read_continuous
 from milo_sampling import select
 from milo_surface import extract, triangulate
@@ -25,10 +26,15 @@ def arguments(argv=None):
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--continuous", type=Path, help="Native 120k run directory or rank-0 checkpoint")
     p.add_argument("--resume", action="store_true")
-    p.add_argument("--steps", type=int, default=12_000)
+    p.add_argument("--dense", action="store_true", help="Stream surface extraction and adaptively add mesh sites")
+    p.add_argument("--steps", type=int)
     p.add_argument("--warmup", type=int, default=1000, help="Initial signed-field-only updates")
-    p.add_argument("--pivot-gaussians", type=int, default=600_000,
+    p.add_argument("--pivot-gaussians", type=int,
                    help="Number of nine-site owners. All Gaussians remain in the renderer.")
+    p.add_argument("--max-pivot-gaussians", type=int, help="Upper bound after adaptive growth in dense mode")
+    p.add_argument("--grow-count", type=int, default=500_000, help="Maximum extra mesh Gaussians per round")
+    p.add_argument("--grow-every", type=int, default=4000, help="Grow through two thirds of training, 0 disables")
+    p.add_argument("--growth-views", type=int, default=256, help="Diagnostic training cameras per round, 0 for all")
     p.add_argument("--triangulator", choices=("auto", "tetgenpy", "scipy"), default="auto")
     p.add_argument("--rebuild-every", type=int, default=2000)
     p.add_argument("--fusion-views", type=int, default=0, help="Initial training views (0 for all)")
@@ -39,10 +45,20 @@ def arguments(argv=None):
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no-lpips", action="store_true")
     a = p.parse_args(argv)
+    a.streamed = a.dense
+    if a.steps is None:
+        a.steps = 24_000 if a.dense else 12_000
+    if a.pivot_gaussians is None:
+        a.pivot_gaussians = 2_000_000 if a.dense else 600_000
+    if a.max_pivot_gaussians is None:
+        a.max_pivot_gaussians = 4_000_000 if a.dense else a.pivot_gaussians
+    if not a.dense and a.max_pivot_gaussians != a.pivot_gaussians:
+        p.error("Use --dense to enable adaptive growth")
     if (not 0 <= a.warmup < a.steps or a.rebuild_every <= 0 or a.save_every <= 0 or
-            not 1 <= a.pivot_gaussians <= 2_000_000 or
+            not 1 <= a.pivot_gaussians <= a.max_pivot_gaussians <= (4_000_000 if a.dense else 2_000_000) or
+            a.grow_every < 0 or a.grow_count < 1 or a.growth_views < 0 or a.growth_views == 1 or
             min(a.fusion_views, a.refresh_views, a.refresh_every, a.paint_views, a.seed) < 0):
-        p.error("Check pivot count (1–2M), intervals, seed, training steps and view counts")
+        p.error("Check pivot count, growth settings, intervals, seed, training steps and view counts")
     a.source, a.output = [path.expanduser().resolve() for path in (a.source, a.output)]
     if a.output.is_relative_to(a.source) or a.source.is_relative_to(a.output):
         p.error("Keep output separate from the raw capture")
@@ -52,6 +68,8 @@ def arguments(argv=None):
 def config_for(a, data):
     keys = ("scene", "steps", "warmup", "pivot_gaussians", "rebuild_every", "fusion_views",
             "refresh_every", "refresh_views", "seed")
+    if a.dense:
+        keys += ("streamed", "max_pivot_gaussians", "grow_count", "grow_every", "growth_views")
     return dict(version=1, inputs=data.identity, train_views=len(data.train), val_views=len(data.val),
                 weights=WEIGHTS, **{key: getattr(a, key) for key in keys})
 
@@ -71,6 +89,8 @@ def resume(a, data, file, config):
     if obj.get("kind") != "milo_lidar" or not 0 <= obj["step"] <= a.steps:
         raise ValueError("Expected a compatible MILo snapshot")
     saved = obj["config"]
+    if a.dense != saved.get("streamed", False):
+        raise ValueError("Resume with the same dense or standard launch mode")
     mismatch = [k for k, v in config.items() if saved.get(k) != v]
     if mismatch:
         raise ValueError(f"Capture or MILo configuration changed: {', '.join(mismatch)}")
@@ -86,12 +106,19 @@ def resume(a, data, file, config):
     return model, optimizer, saved, obj["step"]
 
 
-def check_surface(K, backend):
+def check_surface(K, backend, streamed=False):
     """Exercise Delaunay, marching and first-hit autograd before a large fusion."""
     xyz = K.new_tensor([[-1., -1., 1.], [1., -1., 1.], [0., 1., 1.], [0., 0., 3.]])
     xyz.requires_grad_()
     signed = K.new_tensor([.5, .5, .5, -.5], requires_grad=True)
-    vertices, faces = extract(xyz, triangulate(xyz, backend=backend), signed)
+    cells = triangulate(xyz, backend=backend)
+    if streamed:
+        from milo_cull import visible_cells
+        from milo_surface import extract_streamed
+        cells = visible_cells(xyz, cells, signed, K, torch.eye(4, device=K.device), 16, 16)
+        vertices, faces = extract_streamed(xyz, cells, signed)
+    else:
+        vertices, faces = extract(xyz, cells, signed)
     z, _, ids = render_surface(vertices, faces, K, torch.eye(4, device=K.device), 16, 16)
     grads = torch.autograd.grad(z[8, 8], (xyz, signed))
     if (ids[8, 8] < 0 or abs(z[8, 8].item() - 2.) > 1e-5 or
@@ -131,7 +158,7 @@ def preflight(model, backend):
                    torch.full_like(scan, 2.), accum)
     if not accum.isfinite().all() or not (accum[2] > 0).any():
         raise RuntimeError("Depth fusion GPU check failed")
-    check_surface(K, backend)
+    check_surface(K, backend, model.streamed)
     print("Continuous RGB and depth gradients, scan projection, fusion and mesh gradients passed", flush=True)
 
 
@@ -151,6 +178,7 @@ def setup(a, data):
     path = find_continuous(Path("/data/3dgs_outputs")/a.scene, a.continuous)
     print(f"Continuous appearance and geometry source {path}", flush=True)
     model, config["continuous"] = read_continuous(path, data)
+    model.streamed = a.streamed
     if model.base_means.is_cuda:
         preflight(model, a.triangulator)
     if seed.is_file():
@@ -172,7 +200,7 @@ def setup(a, data):
                        confidence=model.confidence, field=model.field.detach())
         write_atomic(seed, lambda f: torch.save(payload, f))
         print(f"Saved {seed} before triangulation", flush=True)
-    model.retriangulate(a.triangulator)
+    rebuild(model, a.triangulator)
     with torch.no_grad():
         vertices, faces = model.mesh()
         print(f"Initial MILo mesh · {len(vertices):,} vertices · {len(faces):,} faces", flush=True)
@@ -193,7 +221,7 @@ def optimize(model, optimizer, frame, step, a):
     raw = model.splats()
     rgb, _ = model.rgb(K, pose, w, h, raw)
     depth, alpha = model.depth(K, pose, w, h, raw)
-    vertices, faces = model.mesh()
+    vertices, faces = model.mesh((K, pose, w, h)) if model.streamed else model.mesh()
     surface = render_surface(vertices, faces, K, pose, w, h)
     losses = loss_terms(rgb, depth, alpha, surface, frame, model.sdf(), model.target, model.confidence)
     if not torch.isfinite(losses["total"]):
@@ -227,16 +255,25 @@ def run(a, data):
             order = np.random.default_rng(a.seed+epoch).permutation(data.train)
         if step == a.warmup:
             tqdm.write(f"Step {step:,} · enabling selected Gaussian positions, rotations and scales")
-        if step > a.warmup and step % a.rebuild_every == 0:
-            model.retriangulate(a.triangulator)
         if a.refresh_every and step > 0 and step % a.refresh_every == 0:
             model.fuse(data, views=a.refresh_views)
+        added = 0
+        if (a.dense and a.grow_every and a.warmup < step and step*3 <= a.steps*2
+                and step % a.grow_every == 0):
+            added = grow(model, optimizer, data, a, step)
+            log(a, event="growth", step=step, added=added, pivot_owners=len(model.selected),
+                sites=len(model.field))
+        if added or (step > a.warmup and step % a.rebuild_every == 0):
+            rebuild(model, a.triangulator)
         i = int(order[pos])
         values, nv, nf = optimize(model, optimizer, data.frame(i), step, a)
         if done == 1 or done % 25 == 0:
             vals = {k: float(v) for k, v in values.items()}
-            progress.set_postfix(loss=f"{vals['total']:.4f}", rgb=f"{vals['rgb']:.4f}", faces=f"{nf:,}")
-            log(a, step=done, image=data.names[i], vertices=nv, faces=nf, **vals,
+            geometry = dict(view_vertices=nv, view_faces=nf) if a.streamed else dict(vertices=nv, faces=nf)
+            progress.set_postfix(loss=f"{vals['total']:.4f}", rgb=f"{vals['rgb']:.4f}",
+                                 **{"view_faces" if a.streamed else "faces": f"{nf:,}"})
+            log(a, step=done, image=data.names[i], **geometry, **vals,
+                pivot_owners=len(model.selected), sites=len(model.field), tetrahedra=len(model.cells),
                 peak_gib=torch.cuda.max_memory_allocated(data.device)/2**30 if model.base_means.is_cuda else None)
         if done == a.steps or done == a.warmup or done % a.save_every == 0:
             snapshot(a, data, model, optimizer, config, done)

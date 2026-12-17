@@ -105,6 +105,10 @@ def _evaluate(a, data, model, step):
                  triangles=len(faces), num_GS=model.count, **dict(zip(row, values.mean(0).tolist())),
                  reference="Input LiDAR projected into held-out cameras",
                  mesh_scan=_scan_summary(mesh), gs_scan=_scan_summary(gs))
+    if hasattr(model, "selected"):
+        stats.update(pivot_owners=len(model.selected), sites=len(model.field),
+                     tetrahedra=len(model.cells),
+                     observed_fraction=(model.confidence > 0).float().mean().item())
     if metric is not None:
         stats["lpips_net"] = "vgg"
     write_json(a.output / "stats" / f"{stem}_cameras.json", cameras)

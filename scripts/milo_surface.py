@@ -1,8 +1,8 @@
 """Differentiable MILo pivot geometry and zero-isosurface extraction.
 
 Positive signed distance is outside. Delaunay connectivity is refreshed on a
-slower clock than the crossing edges. Keep the packed topology on device between
-refreshes and save only the tetrahedra. All metric quantities use the same frame.
+slower clock than the crossing edges. Large meshes can stream the crossing cases
+instead of caching all edges. All metric quantities use the same frame.
 """
 from dataclasses import dataclass
 from itertools import combinations, product
@@ -154,11 +154,14 @@ def prepare(cells, n):
 
 
 @torch.no_grad()
-def _cut_edges(positions, topology, sdf, radii, inside):
-    edges = topology.edges
-    a, b = edges.unbind(-1)
-    cut = (inside[a] != inside[b]).nonzero().flatten()
-    pairs = edges[cut]
+def _cut_edges(positions, edges, sdf, radii, inside, *, crossings_only=False):
+    if crossings_only:
+        cut = torch.arange(len(edges), device=edges.device)
+        pairs = edges
+    else:
+        a, b = edges.unbind(-1)
+        cut = (inside[a] != inside[b]).nonzero().flatten()
+        pairs = edges[cut]
     if radii is not None:
         # Suppress crossings on edges longer than their combined local support.
         supported = cut.new_empty(len(cut), dtype=torch.bool)
@@ -185,6 +188,24 @@ def _cut_edges(positions, topology, sdf, radii, inside):
 
 
 @torch.no_grad()
+def _orient(indices, anchors, refs, xyz, positions):
+    """Form a triangle or split quad, discarding invalid faces and orienting outward."""
+    p, q, r, s = refs[indices].unbind(1)
+    faces = torch.stack((p, q, r, q, s, r), dim=1).view(-1, 3)
+    a, b, c = faces.unbind(1)
+    good = (a >= 0) & (b >= 0) & (c >= 0) & (a != b) & (b != c) & (a != c)
+    rows = good.nonzero().flatten()
+    tri = faces[rows]
+    anchor = positions[anchors[rows >> 1]]
+    x, y, z = xyz[tri].unbind(1)
+    normal = torch.linalg.cross(y-x, z-x)
+    # The negative endpoint lies on the interior side of both triangles.
+    flip = ((anchor-x)*normal).sum(-1) > 0
+    tri = torch.where(flip[:, None], tri.flip(1), tri)
+    return tri[normal.square().sum(-1) > 0]
+
+
+@torch.no_grad()
 def _connect(topology, inside, refs, xyz, positions):
     cells = topology.cells
     # Only the sign code and edge indices depend on the discrete topology.
@@ -198,19 +219,7 @@ def _connect(topology, inside, refs, xyz, positions):
         ids = active[start:start + _BLOCK]
         case = topology.cases[bits[ids].long()]
         indices = topology.cell_edges[ids].gather(1, case[:, :4])
-        p, q, r, s = refs[indices].unbind(1)
-        faces = torch.stack((p, q, r, q, s, r), dim=1).view(-1, 3)
-        a, b, c = faces.unbind(1)
-        good = (a >= 0) & (b >= 0) & (c >= 0) & (a != b) & (b != c) & (a != c)
-        rows = good.nonzero().flatten()
-        tri = faces[rows]
-        anchor = positions[cells[ids, case[:, 4]][rows >> 1]]
-        x, y, z = xyz[tri].unbind(1)
-        normal = torch.linalg.cross(y-x, z-x)
-        # The negative endpoint lies on the interior side of both triangles.
-        flip = ((anchor-x)*normal).sum(-1) > 0
-        tri = torch.where(flip[:, None], tri.flip(1), tri)
-        parts.append(tri[normal.square().sum(-1) > 0])
+        parts.append(_orient(indices, cells[ids, case[:, 4]], refs, xyz, positions))
     if not parts:
         return cells.new_empty((0, 3))
     return torch.cat(parts)
@@ -232,16 +241,158 @@ def extract(positions, cells, sdf, radii=None):
     if radii is not None:
         radii = radii.reshape(-1)
     inside = sdf < 0
-    pairs, refs = _cut_edges(positions, topo, sdf, radii, inside)
+    pairs, refs = _cut_edges(positions, topo.edges, sdf, radii, inside)
+    xyz = _interpolate(positions, sdf, pairs)
+    faces = _connect(topo, inside, refs, xyz, positions)
+    return _compact(xyz, faces)
+
+
+def _interpolate(positions, sdf, pairs):
     a, b = pairs.unbind(1)
     da, db = sdf[a], sdf[b]
     t = da / (da - db)
-    xyz = torch.lerp(positions[a], positions[b], t[:, None])
-    faces = _connect(topo, inside, refs, xyz, positions)
+    return torch.lerp(positions[a], positions[b], t[:, None])
+
+
+def _compact(xyz, faces):
     with torch.no_grad():
-        used = refs.new_zeros(len(xyz), dtype=torch.bool)
+        used = faces.new_zeros(len(xyz), dtype=torch.bool)
         used[faces] = True
         selected = used.nonzero().flatten()
         rank = used.cumsum(dim=0, dtype=torch.int32) - 1
         triangles = rank[faces].long()
     return xyz[selected], triangles
+
+
+# For each sign case, the two endpoints of each of the four crossing slots
+# followed by an interior anchor. Slot 4 repeats slot 3 for a triangular case.
+_SLOTS = tuple(tuple(_PAIRS[e][side] for side in (0, 1) for e in case[:4]) + case[4:]
+               for case in _TABLE)
+
+
+def _merge_crossings(blocks, indices):
+    """Weld crossing keys across blocks in disjoint sorted ranges.
+
+    Each block contains unique, sorted int64 keys. A regular sample bounds the
+    size of a merge sort even when most crossings involve one small region of
+    pivot IDs. Search each boundary with side=left, so equal keys from different
+    blocks always go to the same range. The resulting vertex order also matches
+    the cached path, including its deterministic tie break at exact zeros.
+    """
+    if len(blocks) == 1:
+        return blocks.pop()
+    # For k blocks a partition spans k samples plus at most k ties at its
+    # left boundary and a partial stride per block. At production sizes this
+    # bounds a merge sort by 3*_BLOCK keys even under extreme key skew.
+    stride = max(1, _BLOCK // len(blocks))
+    sample = torch.cat([block[stride-1::stride] for block in blocks]).sort().values
+    cuts = sample[len(blocks)-1::len(blocks)].contiguous()
+    ends = torch.stack([torch.searchsorted(block, cuts, out_int32=True)
+                        for block in blocks], dim=1).cpu().tolist()
+    ends.append([len(block) for block in blocks])
+    begin = [0] * len(blocks)
+    maps = [[] for _ in blocks]
+    ranges = []
+    offset = 0
+    for end in ends:
+        if begin == end:
+            continue
+        part = torch.cat([block[a:b] for block, a, b in zip(blocks, begin, end) if a < b])
+        keys, inverse = torch.unique(part, return_inverse=True)
+        ranges.append(keys)
+        offsets = inverse.int().add_(offset)
+        offset += len(keys)
+        pos = 0
+        for target, a, b in zip(maps, begin, end):
+            if a < b:
+                target.append(offsets[pos:pos+b-a])
+                pos += b-a
+        begin = end
+        del part, inverse
+    blocks.clear()
+    for i, chunks in enumerate(maps):
+        sl = slice(i*_BLOCK, (i+1)*_BLOCK)
+        indices[sl] = torch.cat(chunks)[indices[sl]]
+        chunks.clear()
+    return torch.cat(ranges)
+
+
+@torch.no_grad()
+def _stream_crossings(cells, inside):
+    """Retain four crossing slots and one anchor per active tetrahedron only."""
+    n = len(inside)
+    pieces = []
+    for start in range(0, len(cells), 8*_BLOCK):
+        rows = cells[start:start+8*_BLOCK]
+        first = inside[rows[:, 0]]
+        active = first != inside[rows[:, 1]]
+        for j in (2, 3):
+            active |= first != inside[rows[:, j]]
+        pieces.append(active.nonzero().flatten().int().add_(start))
+    if not pieces:
+        return cells.new_empty((0, 2)), cells.new_empty((0, 4)), cells.new_empty(0)
+    ids = torch.cat(pieces)
+    del pieces, first, active
+    indices = ids.new_empty((len(ids), 4))
+    anchors = ids.new_empty(len(ids))
+    if not len(ids):
+        return ids.new_empty((0, 2)), indices, anchors
+    if len(ids) >= 2**29:
+        raise ValueError("Too many active tetrahedra for 32-bit edge indices")
+    blocks = []
+    columns = ids.new_tensor(_SLOTS, dtype=torch.long)
+    weights = ids.new_tensor([1, 2, 4, 8], dtype=torch.uint8)
+    for start in range(0, len(ids), _BLOCK):
+        sl = slice(start, start + _BLOCK)
+        # Use the same canonical diagonal as prepare() without storing a
+        # second copy of the entire sorted tetrahedralization.
+        rows = cells[ids[sl]].int().sort(dim=1).values
+        codes = (inside[rows] * weights).sum(1)
+        slots = rows.gather(1, columns[codes])
+        anchors[sl] = slots[:, 8]
+        keys = slots[:, :4].long() * n + slots[:, 4:8]
+        block, inverse = torch.unique(keys, return_inverse=True)
+        indices[sl] = inverse
+        blocks.append(block)
+        del keys, inverse, slots, rows, codes
+    del ids
+    keys = _merge_crossings(blocks, indices)
+    edges = torch.stack(((keys // n).int(), (keys % n).int()), dim=1)
+    return edges, indices, anchors
+
+
+def extract_streamed(positions, cells, sdf, radii=None):
+    """March raw tetrahedra without building the full, persistent edge index.
+
+    Vertex positions, winding, long-edge rejection and derivatives follow
+    extract(). This trades per-update sorting of surface crossings for a
+    smaller memory footprint. Sorting workspaces are block-sized. Only the raw
+    tetrahedra, surface-sized connectivity and point attributes span blocks.
+    """
+    n = len(positions)
+    if (positions.shape != (n, 3) or n >= 2**31 or sdf.numel() != n
+            or (radii is not None and radii.numel() != n)):
+        raise ValueError("Positions, distances and radii must describe the same set of pivots")
+    if (cells.ndim != 2 or cells.shape[1] != 4 or len(cells) >= 2**31
+            or cells.dtype not in (torch.int32, torch.int64)):
+        raise ValueError("Expected Tx4 integer tetrahedra within int32 range")
+    if len(cells):
+        lo, hi = torch.aminmax(cells)
+        if lo < 0 or hi >= n:
+            raise ValueError("Tetrahedron index out of range")
+    sdf = sdf.reshape(-1)
+    if radii is not None:
+        radii = radii.reshape(-1)
+    inside = sdf < 0
+    edges, indices, anchors = _stream_crossings(cells, inside)
+    pairs, refs = _cut_edges(positions, edges, sdf, radii, inside, crossings_only=True)
+    del edges, inside
+    xyz = _interpolate(positions, sdf, pairs)
+    parts = []
+    for start in range(0, len(indices), _BLOCK):
+        sl = slice(start, start + _BLOCK)
+        parts.append(_orient(indices[sl], anchors[sl], refs, xyz, positions))
+    del indices, anchors, refs
+    faces = torch.cat(parts) if parts else pairs.new_empty((0, 3))
+    del parts
+    return _compact(xyz, faces)
