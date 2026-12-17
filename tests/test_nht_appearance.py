@@ -1,0 +1,259 @@
+"""CPU oracle for the initializer and a small end-to-end fixed-geometry fit."""
+import json
+from pathlib import Path
+import struct
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+from PIL import Image
+import pytest
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from diagnose_local_run import load_config
+import nht_appearance as app
+from nht_live_models import LiveScene
+import train_nht_appearance as fit
+
+
+def write_ply(root, iteration):
+    path = root / f"point_cloud/iteration_{iteration}/point_cloud.ply"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = ["x", "y", "z", "opacity", "rot_0", "rot_1", "rot_2", "rot_3",
+              "scale_0", "scale_1", "scale_2", "f_dc_0", "f_dc_1", "f_dc_2"]
+    fields += [f"f_rest_{i}" for i in range(45)]
+    header = ["ply", "format binary_little_endian 1.0", "element vertex 2"]
+    header += [f"property float {name}" for name in fields]
+    points = np.array([[0., 0., 2., 2., 2., 0., 0., 0., -2., -2., -2., -.6, .5, 1.] + [.01]*45,
+                       [.3, 0., 3., 1., 1., 0., 0., 0., -1., -2., -1., .6, -1., .2] + [.02]*45])
+    path.write_bytes(("\n".join(header) + "\nend_header\n").encode() + points.astype("<f4").tobytes())
+    return path
+
+
+@pytest.fixture
+def scene(tmp_path):
+    source, output = tmp_path / "raw", tmp_path / "orange_office/nht/appearance_3dgs"
+    sparse = source / "sparse/0"
+    sparse.mkdir(parents=True)
+    (source / "images").mkdir()
+    (sparse / "cameras.bin").write_bytes(struct.pack("<QiiQQ4d", 1, 1, 1, 16, 16, 28., 28., 8., 8.))
+    rows = []
+    with (sparse / "images.bin").open("wb") as f:
+        f.write(struct.pack("<Q", 9))
+        for i in reversed(range(9)):
+            f.write(struct.pack("<i7di", i+1, 1., 0., 0., 0., -.05*i, 0., 0., 1))
+            f.write(f"{i}.png".encode() + b"\0" + struct.pack("<Q", 0))
+            Image.new("RGB", (16, 16), (60+i, 99, 180)).save(source / f"images/{i}.png")
+            rows.append(dict(img_name=str(i), position=[.1*i + 1., 0., 0.], rotation=np.eye(3).tolist()))
+    (source / "cameras.json").write_text(json.dumps(rows))
+    write_ply(source, 9999)
+    write_ply(source, 12800)
+    write_ply(source, 16000).write_bytes(b"ply\n")
+    return ["--source", str(source), "--output", str(output), "--steps", "3", "--workers", "0"]
+
+
+def test_pick_latest_align_and_split(scene):
+    a = fit.arguments(scene)
+    fit.main(scene + ["--check"])
+    assert not a.output.exists()
+    path = fit.choose_ply(a)
+    assert path.parent.name == "iteration_12800"
+    assert fit.choose_ply(fit.arguments(scene + ["--iteration", "9999"])).parent.name == "iteration_9999"
+    with pytest.raises(ValueError):
+        fit.choose_ply(fit.arguments(scene + ["--iteration", "16000"]))
+    photos = fit.Photos(a, path)
+    assert photos.eval == [0, 8] and photos.train == list(range(1, 8))
+    np.testing.assert_allclose(photos.cams.camtoworlds[:, 0, 3], 1. + .1*np.arange(9))
+    np.testing.assert_allclose(photos.cams.camtoworlds[:, :3, :3], np.tile(np.eye(3), (9, 1, 1)))
+    a.colmap_frame = True
+    assert fit.Photos(a, path).cams.camtoworlds[0, 0, 3] == 0.
+    whole = fit.order(photos.train, 42, 0, 25)
+    assert fit.order(photos.train, 42, 5, 25) == whole[5:]
+    assert sorted(whole[:7]) == photos.train and not set(whole).intersection(photos.val)
+
+
+class Shader(torch.nn.Module):
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.backbone = torch.nn.Module()
+        self.backbone.params = torch.nn.Parameter(torch.randn(128*(48+2*128+16)) * .05)
+        self.ray_dir_scale, self.encoded_dim = 3., 24
+
+
+def decode(encoded, params):
+    # The plain-torch reference uses the pinned tcnn linear weight layout.
+    x = F.pad(encoded, (0, 48-24), value=1.)
+    x[..., 24:33] = torch.linspace(-2., 3., 9)
+    blocks = params.split([48*128, 128*128, 128*128, 16*128])
+    for block in blocks[:-1]:
+        x = F.linear(x, block.view(128, -1)).relu()
+    return F.linear(x, blocks[-1].view(16, 128)[:3]).sigmoid()
+
+
+def test_dc_mixture_and_padded_fp16_decoder():
+    rgb = torch.rand(1024, 3)
+    rgb[:3] = torch.eye(3)
+    features = app.dc_features((rgb-.5)/app.C0).half().float().view(-1, 4, 12)
+    params = Shader().backbone.params
+    app.seed_decoder(params)
+    phases = (features * torch.tensor([.1, .3, .4, .2])[None, :, None]).sum(1)
+    data = torch.stack((phases.sin(), phases.cos()), dim=-1).flatten(1)
+    for alpha, beta in [(1., 0.), (.57, .28), (0., 0.)]:
+        mixed = alpha*data + beta*data.flip(0)
+        decoded = decode(mixed.half(), params.detach().half()).float()
+        torch.testing.assert_close(decoded, alpha*rgb + beta*rgb.flip(0), atol=.008, rtol=0)
+    with pytest.raises(ValueError, match="pinned"):
+        app.seed_decoder(torch.ones(32))
+
+
+@pytest.fixture
+def kernels(monkeypatch):
+    """Two overlapping transmittance layers. Only the CUDA entry points are replaced."""
+    def weights(opacities, height, width):
+        y, x = torch.meshgrid(torch.linspace(-1, 1, height), torch.linspace(-1, 1, width), indexing="ij")
+        a = opacities[:, None, None] * (-(x*x + y*y)).exp()
+        return a * torch.cat((torch.ones_like(a[:1]), (1.-a).cumprod(0)[:-1]))
+
+    def fused(**kw):
+        assert not any(kw[name].requires_grad for name in app.FROZEN)
+        assert kw["viewmat"].shape == (4, 4) and kw["K"].shape == (3, 3)
+        assert (kw["quats"].norm(dim=-1) - 1).abs().max() < 1.e-6
+        w = weights(kw["opacities"], kw["height"], kw["width"])
+        f = kw["features"].view(-1, 4, 12).mean(1)
+        harmonics = torch.stack((f.sin(), f.cos()), -1).flatten(1)
+        return decode(torch.einsum("nhw,nc->hwc", w, harmonics), kw["mlp_params"]), w.sum(0)
+
+    controls = []
+    def rasterization(**kw):
+        assert kw["sh_degree"] == 3 and kw["colors"].shape == (2, 16, 3)
+        assert kw["with_ut"] == kw["with_eval3d"]
+        controls.append(kw["with_ut"])
+        w = weights(kw["opacities"], kw["height"], kw["width"])
+        rgb = torch.einsum("nhw,nc->hwc", w, kw["colors"][:, 0] * app.C0 + .5)
+        return rgb[None], w.sum(0)[None, ..., None], {}
+
+    monkeypatch.setitem(sys.modules, "gsplat.nht", SimpleNamespace(
+        nht_fused_render=fused, DeferredShaderModule=Shader, nht_fused_supported=lambda *a, **k: (True, "")))
+    monkeypatch.setitem(sys.modules, "gsplat.rendering", SimpleNamespace(rasterization=rasterization))
+    return controls
+
+
+def test_fit_checkpoint_and_viewer(scene, kernels, tmp_path):
+    a = fit.arguments(scene)
+    ply = fit.choose_ply(a)
+    before = ply.read_bytes()
+    photos = fit.Photos(a, ply)
+    raw, coeffs, _ = fit.load_ply(ply, "cpu")
+    a.output.mkdir(parents=True)
+    fit.train(a, photos, ply, torch.device("cpu"))
+    assert kernels == [False, True, False, True]
+    assert before == ply.read_bytes()
+    state = torch.load(a.output / "ckpts/ckpt_2_rank0.pt", weights_only=True, mmap=True)
+    for key in app.FROZEN:
+        assert torch.equal(state["splats"][key], raw[key])
+    assert set(state["splats"]) == {*app.FROZEN, "features"} and state["step"] == 2
+    assert state["splats"]["features"].dtype == torch.float16
+    assert not torch.equal(state["splats"]["features"].view(-1, 4, 12)[:, :, :3],
+                           app.dc_features(coeffs[:, 0]).half().view(-1, 4, 12)[:, :, :3])
+    assert "backbone.params" in state["deferred_ema"]
+    assert not torch.equal(state["deferred_ema"]["backbone.params"], state["deferred_module"]["backbone.params"])
+    assert load_config(a.output / "cfg.yml")["camera_model"] == "pinhole"
+    metrics = json.loads((a.output / "metrics.json").read_text())
+    assert set(metrics) == {"3dgs_sh", "3dgut_sh", "nht_00000", "nht_00003"}
+    for item in metrics.values():
+        assert [v["image"] for v in item["views"]] == ["0.png", "8.png"]
+    assert (a.output / "renders/view_00008/nht_00003.png").is_file()
+    with pytest.raises(FileExistsError):
+        fit.train(a, photos, ply, torch.device("cpu"))
+    # Same metadata format as the user's existing Continuous run.
+    reference = a.output.parent / "continuous"
+    reference.mkdir()
+    probe = json.loads((a.output / "probe.json").read_text())
+    probe["lidar"]["colmap_to_training"] = np.eye(4).tolist()
+    (reference / "probe.json").write_text(json.dumps(probe))
+    models, notices = LiveScene("orange_office", tmp_path).scan()
+    assert not notices and len(models) == 1
+    model = next(iter(models.values()))
+    assert model.kind == "nht" and model.update == 3
+    np.testing.assert_allclose(model.transform, photos.transform)
+
+
+def test_resume_keeps_optimizer_and_pins_ply(scene, kernels):
+    a = fit.arguments(scene)
+    ply = fit.choose_ply(a)
+    photos = fit.Photos(a, ply)
+    model_args = fit.load_ply(ply, "cpu")
+    raw, coeffs, _ = model_args
+    app_model = app.Appearance(raw, app.dc_features(coeffs[:, 0]), app.create_shader("cpu"))
+    assert {id(p) for g in app_model.optimizer.param_groups for p in g["params"]} == {
+        id(app_model.features), id(app_model.shader.backbone.params)}
+    batch = fit.frame(photos[1], "cpu")
+    app_model.update(*batch, 0, 3)
+    fit.save(a.output, app_model, 1, 3, photos.signature)
+    fit.write_json(a.output / "probe.json", photos.manifest(a, ply))
+    write_ply(a.source, 20000)
+    assert fit.choose_ply(fit.arguments(scene + ["--resume"])) == ply
+    with pytest.raises(ValueError):
+        fit.restore(a.output / "resume.pt", "wrong", raw, app.create_shader("cpu"))
+    restored, done = fit.restore(a.output / "resume.pt", photos.signature, raw, app.create_shader("cpu"))
+    assert done == 1
+    for model in (app_model, restored):
+        model.update(*batch, 1, 3)
+    assert torch.equal(app_model.features, restored.features)
+    assert torch.equal(app_model.ema, restored.ema)
+    assert torch.equal(app_model.shader.backbone.params, restored.shader.backbone.params)
+    raw["means"].add_(1.)
+    with pytest.raises(RuntimeError, match="Frozen"):
+        restored.checkpoint(2)
+
+
+def test_zero_updates_saves_initial_and_never_steps(scene, kernels, monkeypatch):
+    a = fit.arguments(scene + ["--steps", "0"])
+    ply = fit.choose_ply(a)
+    photos = fit.Photos(a, ply)
+    a.output.mkdir(parents=True)
+    monkeypatch.setattr(app.Appearance, "update", lambda *args: pytest.fail("unexpected update"))
+    fit.train(a, photos, ply, torch.device("cpu"))
+    initial = torch.load(a.output / "ckpts/initial.pt", weights_only=True, mmap=True)
+    assert initial["step"] == -1
+    assert not list((a.output / "ckpts").glob("ckpt_*"))
+    assert not (a.output / "resume.pt").exists()
+    assert torch.equal(initial["deferred_module"]["backbone.params"], initial["deferred_ema"]["backbone.params"])
+    _, coeffs, _ = fit.load_ply(ply, "cpu")
+    expected = app.dc_features(coeffs[:, 0]).half().view(-1, 4, 12)[:, :, :3]
+    assert torch.equal(initial["splats"]["features"].view(-1, 4, 12)[:, :, :3], expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires the NHT CUDA build")
+def test_native_fused_fit_and_inference(scene):
+    from nht_checkpoint_renderer import CheckpointRenderer
+    a = fit.arguments(scene)
+    ply = fit.choose_ply(a)
+    photos = fit.Photos(a, ply)
+    a.output.mkdir(parents=True)
+    fit.train(a, photos, ply, torch.device("cuda:0"))
+    ckpt = a.output / "ckpts/ckpt_2_rank0.pt"
+    viewer = CheckpointRenderer(ckpt, load_config(a.output / "cfg.yml"))
+    rgb, _ = viewer.render(photos.cams.camtoworlds[0], photos.cams.Ks[0], 16, 16)
+    with Image.open(a.output / "renders/view_00000/nht_00003.png") as image:
+        np.testing.assert_allclose(rgb, np.asarray(image), atol=2, rtol=0)
+
+
+def test_fixed_geometry_recovers_changed_colors(scene, kernels):
+    torch.manual_seed(42)
+    a = fit.arguments(scene)
+    raw, coeffs, _ = fit.load_ply(fit.choose_ply(a), "cpu")
+    model = app.Appearance(raw, app.dc_features(coeffs[:, 0]), app.create_shader("cpu"))
+    pose, K = torch.eye(4), torch.eye(3)
+    with torch.no_grad():
+        initial, _ = model.render(pose, K, 16, 16)
+        target = initial.flip(-1)
+        before = F.l1_loss(initial, target)
+    for step in range(40):
+        model.update(pose, K, target, step, 40)
+    with torch.no_grad():
+        result, _ = model.render(pose, K, 16, 16)
+        assert F.l1_loss(result, target) < .5 * before
+    model.checkpoint(40)
