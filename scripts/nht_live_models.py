@@ -81,10 +81,12 @@ class Model:
 
 
 class LiveScene:
-    def __init__(self, scene, root, source=None, extra=()):
+    def __init__(self, scene, root, source=None, extra=(), *, appearance=False):
         self.scene, self.parent, self.extra = scene, Path(root) / scene, extra
+        self.appearance = appearance
         self.base = SCENES[scene][0]
-        for name in (self.base, "planar-moge_all", "continuous", "surface_all"):
+        runs = ("appearance_3dgs",) if appearance else (self.base, "planar-moge_all", "continuous", "surface_all")
+        for name in runs:
             try:
                 self.reference = run_dir(self.parent, name)
                 self.probe = json.loads((self.reference / "probe.json").read_text())
@@ -93,7 +95,11 @@ class LiveScene:
             except (FileNotFoundError, KeyError, ValueError, TypeError):
                 continue
         else:
+            if appearance:
+                raise ValueError(f"No usable appearance_3dgs/probe.json under {self.parent}/nht. Start the appearance run first.")
             raise ValueError(f"No Continuous or Planar camera manifest under {self.parent}")
+        if appearance and self.probe.get("variant") != "appearance_3dgs_v1":
+            raise ValueError("Expected the fixed 3DGS appearance run")
         raw = Path(source or self.probe["source_scene"]).expanduser()
         if source is None and not raw.is_dir():
             raw = Path("/data/colmap_scenes") / scene
@@ -255,7 +261,36 @@ class LiveScene:
             # MeshRenderer transforms world vertices once. draw() keeps the normalized camera.
             yield Model(mesh, directory, "mesh", label, 0, self.transform, stamp, 6, {})
 
+    def _appearance_models(self):
+        """Both models already use the PLY frame applied by load_recorded_cameras."""
+        run = self.reference
+        cfg = settings(run)
+        label = "NHT · " + cfg.get("appearance_renderer", "native")
+        checkpoints = run / "ckpts"
+        items = []
+        for path in [checkpoints / "initial.pt", *checkpoints.glob("ckpt_*_rank0.pt")]:
+            match = CHECKPOINT_NAME.fullmatch(path.name)
+            if not match and path.name != "initial.pt":
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+            stamp = signature(path)
+            if _complete_archive(path, stamp):
+                step = int(match[1]) + 1 if match else 0
+                items.append(Model(path, run, "nht", label, step, np.eye(4), stamp, 0, cfg))
+        items.sort(key=lambda m: -m.update)
+        ply = Path(self.probe["input_ply"])
+        if not is_gaussian_ply(ply):
+            raise ValueError(f"Missing or incomplete appearance input PLY at {ply}")
+        match = re.fullmatch(r"iteration_(\d+)", ply.parent.name)
+        step = int(match[1]) if match else 0
+        baseline = {"baseline_antialiasing": self.probe["baseline_antialiasing"]}
+        items.append(Model(ply, run, "3dgs", "3DGS", step, np.eye(4), signature(ply), 1, baseline))
+        return {m.key: m for m in items}, []
+
     def scan(self):
+        if self.appearance:
+            return self._appearance_models()
         found, notices = {}, []
         overrides = []
         for method, path, frame in self.extra:
@@ -297,7 +332,11 @@ def load_sh(model, device="cuda"):
     if model.path.suffix == ".ply":
         splats, coeffs, degree = load_ply(model.path, device=device)
         args = model.run / "cfg_args"
-        aa = args.is_file() and "antialiasing=True" in args.read_text()
+        if isinstance(cfg.get("baseline_antialiasing"), bool):
+            aa = cfg["baseline_antialiasing"]
+            splats["quats"] = torch.nn.functional.normalize(splats["quats"], dim=-1)
+        else:
+            aa = args.is_file() and "antialiasing=True" in args.read_text()
     else:
         state = torch.load(model.path, map_location="cpu", mmap=True, weights_only=True)
         if "sh_control" in state:

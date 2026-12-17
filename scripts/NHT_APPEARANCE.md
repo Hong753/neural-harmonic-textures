@@ -67,6 +67,19 @@ Compare `3dgs_sh` with `3dgut_sh` to assess changing the renderer with the same 
 
 ## Inspect saved renders interactively
 
+Start the comparison viewer in a second terminal. Choose an available GPU. This example leaves GPU 7 for the trainer.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+python -u scripts/live_preview.py orange_office --appearance --gpu 6 --port 8113
+```
+
+Open the complete private link printed by the server. The viewer reads the camera transform and exact PLY from `nht/appearance_3dgs/probe.json`. It works independently of Continuous and Planar runs. Until the first checkpoint arrives it shows the source 3DGS and the recorded photo. It then puts the newest complete NHT checkpoint on the left and the source 3DGS on the right. It checks for new saves every ten seconds.
+
+Drag the divider to inspect matching details. Choose **Initial** in B to compare the fitted appearance with update zero, or click **GT photo** for the original image. Drag the view and use WASD to explore. Press R to return to the recorded pose. Disable **Follow latest saved updates** under settings to keep A on a specific checkpoint.
+
 From the same checkout and environment, open the initial NHT model with the viewer script below. Its Python patch uses the saved appearance renderer for pinhole RGB and alpha with the default viewer settings. Unpatched upstream viewers always use their own projection. Depth, normals and non-pinhole views still use the upstream path.
 
 ```bash
@@ -74,14 +87,4 @@ bash scripts/view.sh --gpu 3 --port 8114 \
   --ckpt /data/3dgs_outputs/orange_office/nht/appearance_3dgs/ckpts/initial.pt
 ```
 
-For the existing Orange Office comparison viewer, keep the Continuous or Planar camera manifest in place. Supply the source PLY in its original frame. The following command uses the raw COLMAP frame when there is no Graphdeco camera file.
-
-```bash
-scene=/data/colmap_scenes/orange_office
-frame=colmap
-if [[ -f "$scene/cameras.json" ]]; then frame=auto; fi
-python -u scripts/live_preview.py orange_office --gpu 3 --port 8113 \
-  --gs "$scene" --gs-frame "$frame"
-```
-
-Choose the exact 3DGS iteration printed by the trainer and compare with **NHT · nht/appearance_3dgs**. The first numbered snapshot appears at update 250. **Follow latest saved updates** follows subsequent checkpoints. A standalone alternative after training is `bash scripts/view.sh --gpu 3 --port 8114 --latest-run /data/3dgs_outputs/orange_office/nht/appearance_3dgs`.
+After the first numbered checkpoint, use `bash scripts/view.sh --gpu 3 --port 8114 --latest-run /data/3dgs_outputs/orange_office/nht/appearance_3dgs` to open the latest snapshot in the standalone viewer.

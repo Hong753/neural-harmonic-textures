@@ -129,7 +129,7 @@ if(location.hash)history.replaceState(null,"",location.pathname);
 let state,items=[],index=0,yaw=0,pitch=0,offset=[0,0,0],free=false,flip=false,pair=false,cut=.5,frame=null;
 let version=0,dirty=false,busy=false,moving=false,paused=false,settle,started=false,noticeTimer,poll;
 const num=n=>Number(n).toLocaleString("en-US");
-const caption=m=>m.name+(m.step?"  ·  "+num(m.step):"");
+const caption=m=>m.name+(m.step?"  ·  "+num(m.step):m.kind==="nht"?"  ·  Initial":"");
 const selected=id=>items.find(m=>m.id===id);
 const label=id=>id==="gt"?"GT photo":caption(selected(id));
 const clamp=(x,a,b)=>Math.min(b,Math.max(a,x));
@@ -147,7 +147,7 @@ async function api(path,data){
 }
 function pick(select,options,prior,old,preferred){
  let target=options.find(m=>m.id===prior), prev=old.find(m=>m.id===prior);
- if(prev&&($("follow").checked||!target)){
+ if(prev&&(($("follow").checked&&(!state.appearance||select===a))||!target)){
    const latest=options.find(m=>m.name===prev.name);
    if(latest&&(!target||latest.step>target.step))target=latest;
  }
@@ -183,6 +183,13 @@ async function refresh(){
   $("notices").textContent=data.notices.join("\n\n");
   if(!started||items.map(x=>x.id).join()!==data.models.map(x=>x.id).join()){
     const old=items, prior=[a.value,b.value];items=data.models;
+    if(state.appearance){
+      if(!started){$("follow").checked=true;pair=true}
+      // The server can start while the first checkpoint is still being written.
+      if($("follow").checked&&!old.some(m=>m.kind==="nht")&&items.some(m=>m.kind==="nht")){
+        a.value="";b.value="";pair=state.capacity>1||!free;
+      }
+    }
     pick(a,items,a.value,old);updateB(old);toggles();
     $("compare").disabled=$("gt").disabled=!items.length;
     if(!items.length)message("Waiting for a complete checkpoint…");
@@ -236,7 +243,8 @@ async function render(){
    canvas.width=image.width/ids.length;canvas.height=image.height;
    $("screen").hidden=false;
    $("filename").dataset.last=decodeURIComponent(r.headers.get("X-Camera"));
-   $("status").textContent=canvas.width+" × "+canvas.height+"  ·  "+r.headers.get("X-Render-Ms")+" ms";
+   const waiting=state.appearance&&!items.some(m=>m.kind==="nht");
+   $("status").textContent=waiting?"Waiting for NHT checkpoint":canvas.width+" × "+canvas.height+"  ·  "+r.headers.get("X-Render-Ms")+" ms";
    toggles();size();paint();message("");
  }catch(e){if(!paused&&v===version){$("screen").hidden=true;message(e.message,true,"Retry")}}
  finally{busy=false;clearTimeout(noticeTimer);if(dirty&&!paused)requestAnimationFrame(render)}

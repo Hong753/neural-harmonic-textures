@@ -65,7 +65,8 @@ class Preview:
             if time.monotonic() >= self.next_scan:
                 self.models, self.notices = self.scene.scan()
                 self.next_scan = time.monotonic() + 8
-            return dict(scene=self.scene.scene, gpu=str(self.gpu), count=self.scene.count,
+            return dict(scene=self.scene.scene, appearance=getattr(self.scene, "appearance", False),
+                        gpu=str(self.gpu), count=self.scene.count,
                         stride=self.scene.stride, capacity=self.capacity,
                         models=[m.public() for m in self.models.values()], notices=self.notices)
 
@@ -226,6 +227,8 @@ def main():
     ap.add_argument("scene", choices=PORTS)
     ap.add_argument("--root", type=Path, default=Path("/data/3dgs_outputs"))
     ap.add_argument("--source", type=Path, help="Raw COLMAP capture if it has moved")
+    ap.add_argument("--appearance", action="store_true",
+                    help="Compare the initial and fitted appearance checkpoints with their exact source PLY")
     ap.add_argument("--gpu", type=int, default=0)
     ap.add_argument("--port", type=int)
     ap.add_argument("--bind", default="0.0.0.0")
@@ -239,9 +242,11 @@ def main():
     args = ap.parse_args()
     if args.gpu < 0 or (args.port is not None and not 1 <= args.port <= 65535):
         ap.error("Choose a nonnegative GPU ID and a port from 1 to 65535")
+    if args.appearance and (args.gs or args.gut):
+        ap.error("--appearance already uses the source PLY recorded by the trainer. Omit --gs and --gut.")
     os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
     extra = [(m, p, f) for m, p, f in [("3dgs", args.gs, args.gs_frame), ("3dgut", args.gut, args.gut_frame)] if p]
-    scene = LiveScene(args.scene, args.root.expanduser().resolve(), args.source, extra)
+    scene = LiveScene(args.scene, args.root.expanduser().resolve(), args.source, extra, appearance=args.appearance)
     preview = Preview(scene, args.gpu, args.cache)
     data = preview.catalog()
     print(f"{args.scene} · {scene.count:,} cameras · GPU {args.gpu}")
@@ -251,6 +256,8 @@ def main():
         print("Skipped:", notice)
     if not data["models"]:
         print("Waiting for a complete checkpoint…")
+    elif args.appearance and not any(m.kind == "nht" for m in preview.models.values()):
+        print("Showing the source 3DGS and photo until the first NHT checkpoint is saved.")
     if args.list:
         return
     import torch

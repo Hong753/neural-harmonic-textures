@@ -15,7 +15,8 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from diagnose_local_run import load_config
 import nht_appearance as app
-from nht_live_models import LiveScene
+from live_preview import Preview
+from nht_live_models import LiveScene, load_sh
 import train_nht_appearance as fit
 
 
@@ -182,6 +183,41 @@ def test_fit_checkpoint_and_viewer(scene, kernels, tmp_path):
     model = next(iter(models.values()))
     assert model.kind == "nht" and model.update == 3
     np.testing.assert_allclose(model.transform, photos.transform)
+
+
+def test_appearance_preview_follows_standalone_run(scene, tmp_path):
+    a = fit.arguments(scene)
+    ply = fit.choose_ply(a)
+    photos = fit.Photos(a, ply)
+    photos.aa = True
+    fit.write_json(a.output / "probe.json", photos.manifest(a, ply))
+    # The viewer must pin the requested PLY even if another iteration now exists.
+    write_ply(a.source, 64000)
+    view = Preview(LiveScene("orange_office", tmp_path, appearance=True), gpu=6)
+    data = view.catalog()
+    assert data["appearance"] and [m["kind"] for m in data["models"]] == ["3dgs"]
+    original = next(iter(view.models.values()))
+    assert original.path == ply and original.update == 12800
+    baseline = load_sh(original, device="cpu")
+    assert baseline.settings["rasterize_mode"] == "antialiased"
+    torch.testing.assert_close(baseline.splats["quats"].norm(dim=1), torch.ones(2))
+    fit.write_json(a.output / "cfg.yml", {"appearance_renderer": "ewa-bins"})
+    ckpts = a.output / "ckpts"
+    ckpts.mkdir()
+    torch.save({"step": -1, "feature": torch.zeros(1)}, ckpts / "initial.pt")
+    new = ckpts / "ckpt_249_rank0.pt"
+    new.write_bytes(b"PK")
+    view.next_scan = 0
+    assert [m["step"] for m in view.catalog()["models"]] == [0, 12800]
+    torch.save({"step": 249, "feature": torch.ones(1)}, new)
+    view.next_scan = 0
+    data = view.catalog()
+    assert [(m["name"], m["step"]) for m in data["models"]] == [
+        ("NHT · ewa-bins", 250), ("NHT · ewa-bins", 0), ("3DGS", 12800)]
+    # The PLY frame was already applied once when loading the camera table.
+    np.testing.assert_allclose(view.scene.cameras.camtoworlds, photos.cams.camtoworlds, atol=1.e-9)
+    for model in view.models.values():
+        np.testing.assert_array_equal(model.transform, np.eye(4))
 
 
 def test_resume_keeps_optimizer_and_pins_ply(scene, kernels):
