@@ -1,4 +1,5 @@
 """CPU oracle for the initializer and a small end-to-end fixed-geometry fit."""
+import csv
 import json
 import os
 from pathlib import Path
@@ -260,6 +261,98 @@ def test_comparison_pins_fitted_transfer_and_independent_continuous(scene, tmp_p
     fit.write_json(scratch / "probe.json", {**meta, "source_scene": "/elsewhere"})
     with pytest.raises(ValueError, match="Different source scene"):
         movies.select_models(live)
+
+
+def test_train_psnr_matched_views_and_finished_run_only(scene, tmp_path, monkeypatch, capsys):
+    import probe_appearance_psnr as probe
+    from nht_checkpoint_renderer import CheckpointRenderer
+
+    a = fit.arguments(scene + ["--steps", "5000"])
+    ply = fit.choose_ply(a)
+    photos = fit.Photos(a, ply)
+    scratch = a.output.parent / "continuous"
+    ongoing = a.output.parent / "appearance_3dgs_30k"
+    for run, update in [(a.output, 5000), (ongoing, 10000), (scratch, 120000)]:
+        (run / "ckpts").mkdir(parents=True)
+        torch.save(dict(step=update-1, features=torch.ones(1)), run / f"ckpts/ckpt_{update-1}_rank0.pt")
+        fit.write_json(run / "cfg.yml", {"deferred_opt_feature_dim": 48} if run == scratch
+                       else {"appearance_renderer": "ewa"})
+    fit.write_json(a.output / "probe.json", photos.manifest(a, ply))
+    fit.write_json(ongoing / "probe.json", {**photos.manifest(a, ply), "steps": 30000})
+    transform = np.diag([.5, .5, .5, 1.])
+    meta = dict(source_scene=str(a.source), lidar=dict(colmap_to_training=transform.tolist()),
+                train_views=7, original_train_views=7, final_validation_views=2,
+                validation_all_images=["0.png", "8.png"], stop_step=120000)
+    fit.write_json(scratch / "probe.json", meta)
+    args = ["orange_office", "--root", str(tmp_path)]
+    with pytest.raises(ValueError, match="finished appearance"):
+        probe.main(args + ["--check"])
+    fit.write_json(a.output / "complete.json", dict(input_ply=str(ply), updates=5000, renderer="ewa"))
+    probe.main(args + ["--check"])
+    output = capsys.readouterr().out
+    assert "ckpt_4999_rank0.pt" in output and "ckpt_119999_rank0.pt" in output and "30k" not in output
+    assert not (a.output.parent / "comparisons").exists()
+
+    # Exercise the older sample-only Continuous split format as well.
+    del meta["validation_all_images"]
+    meta.update(validation_indices=[0, 1], validation_images=["0.png", "8.png"], train_sample_images=["1.png", "7.png"])
+    fit.write_json(scratch / "probe.json", meta)
+    live = LiveScene("orange_office", tmp_path, appearance=True)
+    models, train = probe.inputs(live)
+    assert train == list(range(1, 8))
+    calls = [[], [], []]
+
+    def output_for(method, pose, K, w, h):
+        i = len(calls[method]) + 1
+        assert (w, h) == (16, 16) and K[0, 0] == 28.
+        assert pose[0, 3] == pytest.approx(.025*i if method == 2 else 1. + .1*i, abs=1.e-6)
+        calls[method].append(i)
+        target = torch.tensor([60.+i, 99., 180.]) / 255.
+        return (target + i*(method+1)*.5/255.).expand(h, w, 3), torch.ones(h, w)
+
+    def rasterization(**kw):
+        rgb, alpha = output_for(0, kw["viewmats"][0].inverse(), kw["Ks"][0], kw["width"], kw["height"])
+        return rgb[None], alpha[None, ..., None], {}
+
+    def native_render(splats, viewmat, K, width, height):
+        rgb, alpha = output_for(2, viewmat.inverse(), K, width, height)
+        return rgb[None], alpha[None, ..., None], {}
+
+    monkeypatch.setitem(sys.modules, "gsplat.rendering", SimpleNamespace(rasterization=rasterization))
+    original = load_sh(models[0], device="cpu")
+    transfer = SimpleNamespace(render_float=lambda *args: output_for(1, *args))
+    native = CheckpointRenderer.__new__(CheckpointRenderer)
+    native.device, native.appearance_renderer = "cpu", "native"
+    native.splats, native.renderer = {}, SimpleNamespace(render=native_render)
+    monkeypatch.setattr(probe, "load_renderers", lambda models: (original, transfer, native))
+    probe.main(args)
+    assert calls == [train, train, train]
+    folder, = (a.output.parent / "comparisons/train_psnr").iterdir()
+    info = json.loads((folder / "summary.json").read_text())
+    assert info["views"] == 7 and info["excluded_validation"] == 2
+    with (folder / "per_view.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert [r["image"] for r in rows] == [f"{i}.png" for i in train]
+    for m, key in enumerate(probe.METHODS):
+        expected = -20*np.log10(np.arange(1, 8)*(m+1)*.5/255.)
+        np.testing.assert_allclose([float(r[f"{key}_psnr_db"]) for r in rows], expected, atol=.0001)
+        assert info["models"][key]["psnr_db"] == pytest.approx(expected.mean(), abs=.0001)
+    assert info["models"]["nht_transfer"]["delta_vs_3dgs_db"] == pytest.approx(-6.0206, abs=.0001)
+    fit.write_json(scratch / "probe.json", {**meta, "train_sample_images": ["0.png", "7.png"]})
+    with pytest.raises(ValueError, match="train_sample_images"):
+        probe.inputs(live)
+
+
+@pytest.mark.parametrize("rgb,alpha", [(float("inf"), 1.), (.5, 0.), (.5, float("nan"))])
+def test_psnr_rejects_invalid_views(scene, rgb, alpha):
+    import probe_appearance_psnr as probe
+    a = fit.arguments(scene)
+    cameras = fit.Photos(a, fit.choose_ply(a)).cams
+    model = SimpleNamespace(transform=np.eye(4))
+    renderer = SimpleNamespace(device="cpu", render_float=lambda *args: (
+        torch.full((16, 16, 3), rgb), torch.full((16, 16), alpha)))
+    with pytest.raises(FloatingPointError, match=r"3dgs .*1.png"):
+        probe.score(cameras, [1], [model]*3, [renderer]*3)
 
 
 def test_resume_keeps_optimizer_and_pins_ply(scene, kernels):

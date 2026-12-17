@@ -65,6 +65,20 @@ By default an invalid 3DGUT view is retried with separate SH evaluation and 8 ×
 
 Compare `3dgs_sh` with `3dgut_sh` to assess changing the renderer with the same SH coefficients. Use `3dgut_sh` as the closest control for `native` and `3dgs_sh` for `ewa`. The `ewa-bins` mode changes the candidate list, which can change coverage. Compare `nht_00000` with the later NHT results to measure the gain from fitting under one renderer. The controls use gsplat, the registered intrinsics and a black background. They do not reproduce external per-image exposure tables or custom shaders. The 3DGS control reads the antialiasing flag from `cfg_args` when available.
 
+## Measure PSNR on all training photos
+
+On a free GPU, run the read-only comparison from the same checkout and environment.
+
+```bash
+python -u scripts/probe_appearance_psnr.py orange_office --gpu 6
+```
+
+This scores the original PLY, the final checkpoint recorded in `appearance_3dgs/complete.json` and the independent Continuous NHT checkpoint. A separate `appearance_3dgs_30k` run is outside the search. Add `--check` to verify the input paths and split without rendering, or `--scratch-run RUN_DIR` to select a particular Continuous run.
+
+Each model renders all 2,782 Orange Office training cameras at native resolution. The 398 validation photos are excluded. The probe compares floating-point RGB clamped to [0, 1] with the same decoded photo for all three models. It computes PSNR over all RGB samples in each image, then averages the per-image dB values. The original 3DGS training split is unknown, so the common split is defined by the NHT runs. These are scores for saved checkpoints, with EMA weights when present. The training progress bar scores a single view during optimization.
+
+The terminal prints the means and differences from 3DGS. A versioned folder under `/data/3dgs_outputs/orange_office/nht/comparisons/train_psnr/` contains `summary.json` and `per_view.csv`. A missing photo, inconsistent split, empty render or nonfinite prediction stops the probe.
+
 ## Export the two comparison videos
 
 Once the appearance fit has a numbered checkpoint, run this on a free A100 in the same environment.

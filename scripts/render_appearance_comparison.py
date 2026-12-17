@@ -66,6 +66,27 @@ def select_models(scene, scratch_run=None, transfer_update=None):
     return source, transfer, scratch
 
 
+def load_renderers(models):
+    """Load and cross-check the exact same three models for videos and metrics."""
+    import torch
+    if not torch.cuda.is_available():
+        raise RuntimeError("Rendering the three checkpoints requires a CUDA GPU.")
+    renderers = [load_model(m) for m in models]
+    for m, renderer in zip(models[1:], renderers[1:], strict=True):
+        if renderer.step + 1 != m.update or renderer.appearance_renderer != m.config.get("appearance_renderer", "native"):
+            raise ValueError(f"Checkpoint step or renderer disagrees with the saved run at {m.path}")
+    # A PLY can be replaced at the same iteration path after training. Verify
+    # the frozen tensors before comparing it to the transferred appearance.
+    for key in ("means", "scales", "opacities", "quats"):
+        original = renderers[0].splats[key]
+        frozen = renderers[1].splats[key]
+        if key == "quats":  # The SH loader has already normalized its quaternions.
+            frozen = torch.nn.functional.normalize(frozen, dim=-1)
+        if not torch.equal(original, frozen):
+            raise ValueError(f"The source PLY and transferred NHT disagree on {key}. Check {models[0].path}")
+    return renderers
+
+
 def map_axes(recorded):
     """Fit a horizontal map to the track and keep its longest axis horizontal."""
     xyz = recorded[:, :3, 3]
@@ -294,22 +315,7 @@ def main(argv=None):
         return
     if not a.preview_only and not shutil.which("ffprobe"):
         raise RuntimeError("Install ffmpeg with ffprobe to verify the exported MP4s.")
-    import torch
-    if not torch.cuda.is_available():
-        raise RuntimeError("Rendering the three checkpoints requires a CUDA GPU.")
-    renderers = [load_model(m) for m in models]
-    for m, renderer in zip(models[1:], renderers[1:], strict=True):
-        if renderer.step + 1 != m.update or renderer.appearance_renderer != m.config.get("appearance_renderer", "native"):
-            raise ValueError(f"Checkpoint step or renderer disagrees with the saved run at {m.path}")
-    # A PLY can be replaced at the same iteration path after training. Verify
-    # the frozen tensors before comparing it to the transferred appearance.
-    for key in ("means", "scales", "opacities", "quats"):
-        original = renderers[0].splats[key]
-        frozen = renderers[1].splats[key]
-        if key == "quats":  # The SH loader has already normalized its quaternions.
-            frozen = torch.nn.functional.normalize(frozen, dim=-1)
-        if not torch.equal(original, frozen):
-            raise ValueError(f"The source PLY and transferred NHT disagree on {key}. Check {models[0].path}")
+    renderers = load_renderers(models)
     out.mkdir(parents=True, exist_ok=True)
     if not manifest.exists():
         with manifest.open("x") as stream:

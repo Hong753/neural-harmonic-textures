@@ -61,8 +61,8 @@ class CheckpointRenderer:
         self.num_gaussians = self.splats["means"].shape[0]
 
     @torch.no_grad()
-    def render(self, c2w, K, width: int, height: int) -> tuple[np.ndarray, np.ndarray]:
-        """Return CPU RGB (H,W,3 uint8) and accumulated alpha (H,W float32)."""
+    def render_float(self, c2w, K, width: int, height: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return raw HWC RGB and HW alpha on the rendering device for evaluation."""
         pose = torch.as_tensor(c2w, device=self.device, dtype=torch.float32)
         intrinsics = torch.as_tensor(K, device=self.device, dtype=torch.float32).contiguous()
         if self.appearance_renderer != "native":
@@ -70,10 +70,15 @@ class CheckpointRenderer:
             shader = self.appearance_shader
             rgb, alpha = render(self.geometry, self.splats["features"], shader, shader.backbone.params,
                                 pose, intrinsics, width, height, self.appearance_renderer, self.appearance_aa)
-            image = rgb.clamp(0, 1).mul(255).to(torch.uint8)
-            return image.cpu().numpy(), alpha.float().cpu().numpy()
+            return rgb.float(), alpha.float()
         rgb, alpha, _ = self.renderer.render(
             self.splats, torch.linalg.inv(pose).contiguous(), intrinsics, width, height
         )
-        image = rgb[0].clamp(0, 1).mul(255).to(torch.uint8)
-        return image.cpu().numpy(), alpha[0, :, :, 0].float().cpu().numpy()
+        return rgb[0].float(), alpha[0, :, :, 0].float()
+
+    @torch.no_grad()
+    def render(self, c2w, K, width: int, height: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return CPU RGB (H,W,3 uint8) and accumulated alpha (H,W float32)."""
+        rgb, alpha = self.render_float(c2w, K, width, height)
+        image = rgb.clamp(0, 1).mul(255).to(torch.uint8)
+        return image.cpu().numpy(), alpha.cpu().numpy()

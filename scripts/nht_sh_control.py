@@ -113,11 +113,17 @@ class SHRenderer:
         self.settings, self.device = settings, device
 
     @torch.no_grad()
-    def render(self, pose, K, width, height):
+    def render_float(self, pose, K, width, height):
+        """Return raw HWC RGB and HW alpha before conversion to video pixels."""
         c2w = torch.as_tensor(pose, dtype=torch.float32, device=self.device)[None]
         intrinsics = torch.as_tensor(K, dtype=torch.float32, device=self.device)[None]
-        rgb, _, _ = render_sh(self.splats, self.coeffs, c2w, intrinsics, width, height, self.settings)
-        return rgb[0].clamp(0, 1).mul(255).to(torch.uint8).cpu().numpy()
+        rgb, alpha, _ = render_sh(self.splats, self.coeffs, c2w, intrinsics, width, height, self.settings)
+        return rgb[0].float(), alpha[0, :, :, 0].float()
+
+    @torch.no_grad()
+    def render(self, pose, K, width, height):
+        rgb, _ = self.render_float(pose, K, width, height)
+        return rgb.clamp(0, 1).mul(255).to(torch.uint8).cpu().numpy()
 
 
 class SHCheckpointRenderer(SHRenderer):
