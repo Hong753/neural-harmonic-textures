@@ -263,6 +263,51 @@ def test_comparison_pins_fitted_transfer_and_independent_continuous(scene, tmp_p
         movies.select_models(live)
 
 
+def test_separate_30k_trajectory_run(scene, tmp_path, monkeypatch):
+    import render_appearance_comparison as movies
+
+    a = fit.arguments(scene)
+    ply = fit.choose_ply(a)
+    photos = fit.Photos(a, ply)
+    longer = a.output.parent / "appearance_3dgs_30k"
+    scratch = a.output.parent / "continuous"
+    for run, update in [(a.output, 5000), (longer, 30000), (scratch, 120000)]:
+        (run / "ckpts").mkdir(parents=True)
+        torch.save(dict(step=update-1, features=torch.ones(1)), run / f"ckpts/ckpt_{update-1}_rank0.pt")
+        if run != scratch:
+            fit.write_json(run / "probe.json", {**photos.manifest(a, ply), "steps": update})
+            fit.write_json(run / "cfg.yml", {"appearance_renderer": "ewa" if run == longer else "native"})
+    fit.write_json(scratch / "cfg.yml", {"deferred_opt_feature_dim": 48})
+    fit.write_json(scratch / "probe.json", dict(source_scene=str(a.source),
+                   lidar=dict(colmap_to_training=np.eye(4).tolist())))
+    paths = {}
+
+    def record(out, kind, models, renderers, cameras, w, h, seed, layout, preview_only):
+        assert layout == "map" and seed == 42
+        paths[models[1].update, kind] = movies.plan(cameras, kind, seed)
+
+    monkeypatch.setattr(movies, "load_renderers", lambda models: ())
+    monkeypatch.setattr(movies, "export", record)
+    args = ["orange_office", "--root", str(tmp_path), "--preview-only"]
+    movies.main(args)
+    movies.main(args + ["--transfer-run", longer.name, "--transfer-update", "30000"])
+    root = a.output.parent / "comparisons/appearance_3dgs"
+    manifests = [json.loads(p.read_text()) for p in root.glob("*/comparison.json")]
+    assert len(manifests) == 2
+    by_step = {m["models"][1]["update"]: m["models"] for m in manifests}
+    assert by_step[5000][0] == by_step[30000][0] and by_step[5000][2] == by_step[30000][2]
+    assert by_step[30000][1]["path"] == str(longer / "ckpts/ckpt_29999_rank0.pt")
+    assert by_step[30000][1]["config"]["appearance_renderer"] == "ewa"
+    for kind in ("recorded", "random"):
+        for before, after in zip(paths[5000, kind], paths[30000, kind], strict=True):
+            np.testing.assert_array_equal(before, after)
+    movies.main(args + ["--transfer-run", str(longer), "--transfer-update", "30000", "--check"])
+    with pytest.raises(ValueError, match="No complete appearance checkpoint"):
+        movies.main(args + ["--transfer-run", longer.name, "--transfer-update", "5000"])
+    with pytest.raises(ValueError, match="missing_run"):
+        movies.main(args + ["--transfer-run", "missing_run"])
+
+
 def test_train_psnr_matched_views_and_finished_run_only(scene, tmp_path, monkeypatch, capsys):
     import probe_appearance_psnr as probe
     from nht_checkpoint_renderer import CheckpointRenderer

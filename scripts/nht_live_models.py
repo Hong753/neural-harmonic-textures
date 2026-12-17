@@ -81,11 +81,13 @@ class Model:
 
 
 class LiveScene:
-    def __init__(self, scene, root, source=None, extra=(), *, appearance=False):
+    def __init__(self, scene, root, source=None, extra=(), *, appearance=False, transfer_run=None):
         self.scene, self.parent, self.extra = scene, Path(root) / scene, extra
-        self.appearance = appearance
+        self.appearance = appearance or transfer_run is not None
         self.base = SCENES[scene][0]
-        runs = ("appearance_3dgs",) if appearance else (self.base, "planar-moge_all", "continuous", "surface_all")
+        # Use one run's camera manifest, PLY, renderer settings and snapshots together.
+        transfer = Path(transfer_run).expanduser() if transfer_run is not None else "appearance_3dgs"
+        runs = (transfer,) if self.appearance else (self.base, "planar-moge_all", "continuous", "surface_all")
         for name in runs:
             try:
                 self.reference = run_dir(self.parent, name)
@@ -95,10 +97,10 @@ class LiveScene:
             except (FileNotFoundError, KeyError, ValueError, TypeError):
                 continue
         else:
-            if appearance:
-                raise ValueError(f"No usable appearance_3dgs/probe.json under {self.parent}/nht. Start the appearance run first.")
+            if self.appearance:
+                raise ValueError(f"No usable appearance probe.json for {transfer} in scene {self.scene}.")
             raise ValueError(f"No Continuous or Planar camera manifest under {self.parent}")
-        if appearance and self.probe.get("variant") != "appearance_3dgs_v1":
+        if self.appearance and self.probe.get("variant") != "appearance_3dgs_v1":
             raise ValueError("Expected the fixed 3DGS appearance run")
         raw = Path(source or self.probe["source_scene"]).expanduser()
         if source is None and not raw.is_dir():

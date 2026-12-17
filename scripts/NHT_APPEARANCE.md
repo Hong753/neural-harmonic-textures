@@ -87,6 +87,15 @@ Once the appearance fit has a numbered checkpoint, run this on a free A100 in th
 python -u scripts/render_appearance_comparison.py orange_office --gpu 6
 ```
 
+For the separate 30k fit, select its run directory and final update together. This repeats the same two camera paths in a new `transfer30000` output folder and preserves the 5k videos.
+
+```bash
+python -u scripts/render_appearance_comparison.py orange_office --gpu 6 \
+  --transfer-run appearance_3dgs_30k --transfer-update 30000
+```
+
+`--transfer-run` accepts a run name under the scene's `nht` folder or an absolute directory. Its own manifest selects the source PLY and camera alignment. A missing run or incomplete requested checkpoint stops the export.
+
 | Video | Upper left | Upper right | Lower left | Lower right |
 | --- | --- | --- | --- | --- |
 | `recorded.mp4` | Recorded RGB photo | Original 3DGS | NHT from 3DGS | NHT from scratch |

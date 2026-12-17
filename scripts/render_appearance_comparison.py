@@ -31,7 +31,7 @@ def select_models(scene, scratch_run=None, transfer_update=None):
                  and (m.update > 0 if transfer_update is None else m.update == transfer_update)]
     if not transfers:
         if transfer_update is not None:
-            raise ValueError(f"No complete appearance checkpoint at update {transfer_update}.")
+            raise ValueError(f"No complete appearance checkpoint at update {transfer_update} in {scene.reference}.")
         raise ValueError("No fitted NHT snapshot yet. The default first save is at update 250. "
                          "If training stopped at update 0, resume with train_nht_appearance.py "
                          f"{scene.scene} --resume --skip-3dgut --renderer auto")
@@ -265,6 +265,8 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, default=Path("/data/3dgs_outputs"))
     parser.add_argument("--source", type=Path, help="Override the COLMAP scene directory")
     parser.add_argument("--scratch-run", type=Path, help="Independent native NHT training directory")
+    parser.add_argument("--transfer-run", type=Path,
+                        help="Transfer run name under the scene's nht folder or absolute run directory (default: appearance_3dgs)")
     parser.add_argument("--transfer-update", type=int, help="Default is the latest fit. 0 selects initialization.")
     parser.add_argument("--gpu", type=int, help="Physical CUDA device. Defaults to the current CUDA environment.")
     parser.add_argument("--path", choices=("both", "recorded", "random"), default="both")
@@ -280,7 +282,7 @@ def main(argv=None):
         parser.error("Use a positive panel width of at least 2 and nonnegative seed, GPU and update.")
     if a.gpu is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = str(a.gpu)
-    scene = LiveScene(a.scene, a.root.expanduser().resolve(), a.source, appearance=True)
+    scene = LiveScene(a.scene, a.root.expanduser().resolve(), a.source, appearance=True, transfer_run=a.transfer_run)
     models = select_models(scene, a.scratch_run, a.transfer_update)
     cameras = scene.cameras
     width, height = map(int, cameras.sizes[0])
