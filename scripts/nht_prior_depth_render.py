@@ -27,7 +27,7 @@ def _frustum_rows(means, log_scales, viewmat, K, width, height, chunk_size=26214
     slopes = torch.stack(((K[0, 2] + 1) / K[0, 0], (width + 1 - K[0, 2]) / K[0, 0],
                           (K[1, 2] + 1) / K[1, 1], (height + 1 - K[1, 2]) / K[1, 1]))
     normal_length = torch.sqrt(1 + slopes.square())
-    indices = []
+    masks = []
     for start in range(0, len(means), chunk_size):
         points = means[start:start + chunk_size]
         # Explicit dot products avoid TF32 precision loss in the culling predicate.
@@ -42,8 +42,10 @@ def _frustum_rows(means, log_scales, viewmat, K, width, height, chunk_size=26214
                 & (-x + slopes[1] * z >= -normal_length[1] * radius)
                 & (y + slopes[2] * z >= -normal_length[2] * radius)
                 & (-y + slopes[3] * z >= -normal_length[3] * radius))
-        indices.append(torch.where(keep)[0] + start)
-    return torch.cat(indices) if indices else torch.empty(0, dtype=torch.long, device=means.device)
+        masks.append(keep)
+    # Materializing CUDA indices synchronizes the host. Do this once per
+    # camera instead of once per 262k rows in a multi-million point scan.
+    return torch.where(torch.cat(masks))[0] if masks else means.new_empty(0, dtype=torch.long)
 
 
 def render_prior_depth(splats, camtoworld, K, *, width, height, near_plane=.01, far_plane=1e10):

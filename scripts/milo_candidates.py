@@ -24,7 +24,7 @@ def _cameras(data, views, seed):
     return [train[int((i + phase) * len(train) / views)] for i in range(views)]
 
 
-def _evidence(surface, gaussian, scan, scan_normal):
+def _evidence(surface, gaussian, scan, scan_normal, layout=None):
     """Score the front surface at each pixel. Depth is camera Z in metres."""
     mesh, normal, face = surface
     depth, alpha = gaussian
@@ -47,6 +47,17 @@ def _evidence(surface, gaussian, scan, scan_normal):
     far = F.max_pool2d(z[None], 3, stride=1, padding=1)[0]
     edge = far > z + .04 + .025*z
     score = torch.maximum(4.*missing, torch.maximum(2.*mismatch, 1.*tilted)) + .75*edge
+    if layout is not None:
+        # Upweight gaps and subtle ripples on measured structural patches.
+        # A mask alone never creates a vote at an unobserved depth.
+        plane_z, plane_n = layout["depth"], layout["normal"]
+        support = (layout["weight"] > 0) & ((z-plane_z).abs() <= tolerance)
+        support &= ~((alpha > .35) & (depth > 0) & (depth < plane_z - tolerance))
+        support &= ~(hit & (mesh < plane_z - tolerance))
+        rough = hit & (((normal*plane_n).sum(-1).abs() < .985)
+                       | ((mesh-plane_z).abs() > .01 + .002*z))
+        bonus = torch.where(missing, 1.5, rough.float())
+        score = score + torch.where(support, bonus*layout["weight"], 0.)
     score = torch.where(visible, score * torch.where(measured, 1., .25), 0.)
     return torch.stack((z, tolerance, score, measured), dim=-1).reshape(-1, 4)
 
@@ -69,7 +80,7 @@ def _vote(xyz, evidence, pose, K, h, w, votes):
 
 
 @torch.no_grad()
-def choose(model, data, limit, views, seed):
+def choose(model, data, limit, views, seed, layout=None):
     """Return up to limit additional Gaussian indices. Zero views uses all train poses."""
     if limit < 0 or views < 0:
         raise ValueError("Expected nonnegative limits for growth and training cameras")
@@ -102,7 +113,8 @@ def choose(model, data, limit, views, seed):
         scan_normal = F.normalize(normals[ids].float() @ pose[:3, :3], dim=-1)
         gs = model.depth(K, pose, width, height, raw)
         surface = render_surface(vertices, faces, K, pose, width, height)
-        evidence = _evidence(surface, gs, scan, scan_normal)
+        planes = None if layout is None else layout.targets(i, dict(K=K, c2w=pose, lidar=scan))
+        evidence = _evidence(surface, gs, scan, scan_normal, planes)
         _vote(xyz, evidence, pose, K, height, width, votes)
     del raw, vertices, faces
 

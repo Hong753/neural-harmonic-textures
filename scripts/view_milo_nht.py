@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explore saved MILo meshes and Continuous NHT renders from the same camera."""
+"""Explore NHT and MILo during joint training or checkpoint refinement."""
 
 import argparse
 from functools import cached_property, lru_cache
@@ -29,6 +29,7 @@ MODES = (
     ("mesh_depth", "Mesh depth"),
     ("gaussian_depth", "Gaussian depth"),
 )
+GAUSSIAN_MODES = {"texture", "coverage", "gaussian_depth"}
 LEGENDS = (
     "Latest follows the newest complete snapshot. Initial keeps the starting geometry for comparison.",
     f"Surface support marks Gaussian opacity ≥{ALPHA_MIN:g} without a triangle in magenta. "
@@ -38,6 +39,33 @@ LEGENDS = (
     f"blue 8 m · navy ≥16 m. Black marks misses or Gaussian opacity below {ALPHA_MIN:g}. "
     "Gaussian depth can average several layers.",
 )
+
+
+def _mesh_ready(obj):
+    # Original refinement runs have geometry from their initial checkpoint.
+    if not obj.get("joint"):
+        return True
+    if not isinstance(obj.get("mesh_ready"), bool):
+        raise ValueError("Joint snapshot is missing its mesh stage")
+    return obj["mesh_ready"]
+
+
+@torch.no_grad()
+def _restore_model(obj, device):
+    from milo_model import MiloModel, create_shader
+
+    if _mesh_ready(obj):
+        return MiloModel.from_snapshot(obj, device).eval()
+    if obj.get("kind") != "milo_lidar" or obj.get("version") != 1:
+        raise ValueError("Expected a joint MILo + NHT snapshot")
+    # Prior to the first Delaunay build the scene has no pivot owners. Load
+    # only the current native splats and decoder, leaving optimizer pages cold.
+    state, cfg = obj["model"], obj["shader"]
+    shader = create_shader(cfg, device)
+    shader.load_state_dict({k[7:]: v for k, v in state.items() if k.startswith("shader.")})
+    base = {k: state["base_" + k].to(device, copy=True)
+            for k in ("means", "scales", "quats", "opacities", "features")}
+    return MiloModel(base, shader, cfg, obj["frame"]).eval()
 
 
 @lru_cache(maxsize=8)
@@ -52,24 +80,23 @@ def _metadata(path, stamp):
         raise ValueError("Invalid snapshot origin or update")
     transform = np.eye(4)
     transform[:3, 3] = -center
-    return Path(obj["source"]).expanduser().resolve(), step, transform
+    return Path(obj["source"]).expanduser().resolve(), step, transform, _mesh_ready(obj)
 
 
 class MiloScene(DiskScene):
     def __init__(self, scene, output, source=None, baseline=None):
         super().__init__(scene, output, source)
-        self.baseline = baseline
+        refs = baseline if isinstance(baseline, (list, tuple)) else [baseline]
+        self.baselines = list(dict.fromkeys(Path(p).expanduser().absolute() for p in refs if p))
 
     def scan(self):
         snapshots, notices = {}, []
-        paths = [self.output / name for name in ("final.pt", "checkpoint.pt", "initial.pt")]
-        if self.baseline and self.baseline not in paths:
-            paths.append(self.baseline)
-        for path in paths:
-            baseline = path == self.baseline and path.parent != self.output
-            if baseline and not snapshots:
-                continue  # Keep waiting for the dense job to publish its own first view.
-            name = "baseline" if baseline else path.name
+        paths = [(0, self.output / name) for name in ("final.pt", "checkpoint.pt", "initial.pt")]
+        paths.extend((i, p) for i, p in enumerate(self.baselines, 1) if p.parent != self.output.absolute())
+        for reference, path in paths:
+            if reference and not snapshots:
+                break  # Wait for this run's first checkpoint before showing comparisons.
+            name = f"baseline {reference}" if reference else path.name
             if path.is_symlink() or not path.is_file():
                 continue
             try:
@@ -77,24 +104,28 @@ class MiloScene(DiskScene):
                 if not _complete_archive(path, stamp):
                     notices.append(f"Waiting for {name} to finish writing")
                     continue
-                source, step, transform = _metadata(path, stamp)
+                source, step, transform, ready = _metadata(path, stamp)
                 raw = self.override or source
                 if self.raw is None:
                     self._cameras(raw)
                 if raw != self.raw:
                     raise ValueError("Snapshots reference different captures")
-                snapshots.setdefault((not baseline, step), (path, stamp, transform))
+                snapshots.setdefault((reference, step), (path, stamp, transform, ready))
             except (OSError, RuntimeError, ValueError, KeyError, TypeError, EOFError, pickle.UnpicklingError) as exc:
                 notices.append(f"{name} · {exc}")
         models = {}
-        for i, (current, step) in enumerate(sorted(snapshots, reverse=True)):
-            path, stamp, transform = snapshots[current, step]
+        for i, (reference, step) in enumerate(sorted(snapshots, key=lambda k: (k[0], -k[1]))):
+            path, stamp, transform, ready = snapshots[reference, step]
             # A stable name and changing ID let the shared browser follow the
             # latest step even when starting from initial.pt before training.
             prefix = "Latest" if i == 0 else "Initial" if path.name == "initial.pt" else "Previous"
-            if not current:
-                prefix = "Baseline"
+            if reference:
+                prefix = "Baseline" if len(self.baselines) == 1 else f"Baseline {reference}"
+            if i == 0 and not ready:
+                notices.append("Joint NHT is training. Mesh views appear at the first mesh checkpoint.")
             for priority, (kind, label) in enumerate(MODES):
+                if not ready and kind not in GAUSSIAN_MODES:
+                    continue
                 item = Model(path, path.parent, prefix.lower() + "/" + kind,
                              f"{prefix} · {label}", step, transform, stamp, priority, {})
                 models[item.key] = item
@@ -148,13 +179,11 @@ class MiloPreview(Preview):
 
     @torch.no_grad()
     def _restore(self, item):
-        from milo_model import MiloModel
-
         device = torch.device("cuda", self.gpu)
         torch.cuda.set_device(device)
         obj = _load(item.path, item.stamp)
         print(f"GPU {self.gpu} · {item.path.name} · step {item.update:,}", flush=True)
-        return Snapshot(MiloModel.from_snapshot(obj, device).eval(), device)
+        return Snapshot(_restore_model(obj, device), device)
 
     def renderer(self, model):
         key = (model.path, model.stamp)
@@ -176,7 +205,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("scene", choices=PORTS)
     ap.add_argument("--output", type=Path, help="MILo run directory")
-    ap.add_argument("--baseline", type=Path, help="Reference MILo snapshot from the same capture")
+    ap.add_argument("--baseline", type=Path, action="append",
+                    help="Reference MILo snapshot from the same capture, repeat for multiple runs")
     ap.add_argument("--source", type=Path, help="Override the capture directory if it moved")
     ap.add_argument("--gpu", type=int, default=0, help="CUDA ordinal among visible devices")
     ap.add_argument("--port", type=int)

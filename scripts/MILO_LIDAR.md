@@ -1,5 +1,7 @@
 # Continuous NHT + MILo + LiDAR
 
+For the 128k run from raw LiDAR with joint appearance and mesh optimization, see [JOINT_NHT.md](JOINT_NHT.md).
+
 This experiment refines the **native 120k Continuous** checkpoint. It reads the original camera poses, images and metric LiDAR returns in `sparse/0/points3D.bin`. OMeGa, planar runs and WorldMirror are independent. The output directory is `/data/3dgs_outputs/<scene>/nht/milo_lidar_12k`.
 
 ## Launch on the A100 server

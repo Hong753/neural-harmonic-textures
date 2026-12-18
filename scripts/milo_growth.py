@@ -113,14 +113,15 @@ def append(model, optimizer, rows, factor, target, weight):
 
 
 @torch.no_grad()
-def grow(model, optimizer, data, a, step):
+def grow(model, optimizer, data, a, step, layout=None):
     """Promote previously unselected splats in corroborated gaps and detail."""
     n = len(model.selected)
     wanted = min(a.grow_count, min(a.max_pivot_gaussians, model.count) - n)
     limit = growth_limit(model, wanted)
     if limit <= 0:
         return 0
-    rows = choose(model, data, limit, a.growth_views, a.seed+step)
+    options = {} if layout is None else {"layout": layout}
+    rows = choose(model, data, limit, a.growth_views, a.seed+step, **options)
     if not len(rows):
         return 0
     factor = (model.count / (n + len(rows))) ** (1./3.)

@@ -133,7 +133,7 @@ def preflight(model, backend):
     from omega_lidar import _project
     supported, reason = nht_fused_supported(model.shader, for_training=True)
     if not supported:
-        raise RuntimeError(f"The Continuous checkpoint needs native NHT support: {reason}")
+        raise RuntimeError(f"Native fused NHT support is required: {reason}")
     x = model.base_means.new_tensor
     K = x([[20., 0., 8.], [0., 20., 8.], [0., 0., 1.]])
     pose = torch.eye(4, device=K.device)
@@ -142,14 +142,17 @@ def preflight(model, backend):
     means = x([[-.06, -.03, 1.5], [.12, .04, 1.7]]).requires_grad_()
     raw = dict(means=means, scales=x([[.22,.15,.10],[.18,.12,.25]]).log(),
                quats=x([[1., .14, .28, .12], [1., -.24, .13, -.1]]),
-               opacities=x([.4, .7]).logit(), features=model.base_features[:2])
+               opacities=x([.4, .7]).logit(), features=model.base_features[:2].detach())
+    inputs = [means]
+    if model.shader.backbone.params.requires_grad:
+        inputs.extend([raw["features"].requires_grad_(), model.shader.backbone.params])
     rgb, alpha = model.rgb(K, pose, 16, 16, raw)
     depth, _ = model.depth(K, pose, 16, 16, raw)
-    grad_rgb = torch.autograd.grad(rgb.mean(), means)[0]
+    grad_rgb = torch.autograd.grad(rgb.mean(), inputs)
     grad_z = torch.autograd.grad(depth[alpha > .1].mean(), means)[0]
     if (not (alpha > .1).any() or not torch.isfinite(rgb).all() or not torch.isfinite(depth).all()
-            or any(not g.isfinite().all() or not g.abs().max() > 0 for g in (grad_rgb, grad_z))):
-        raise RuntimeError("Continuous RGB/depth GPU forward or gradient check failed")
+            or any(not g.isfinite().all() or not g.abs().max() > 0 for g in (*grad_rgb, grad_z))):
+        raise RuntimeError("NHT RGB/depth GPU forward or gradient check failed")
     sites = x([[0.,0.,1.99],[.02,0.,2.01],[0.,.04,2.],[0.,0.,1.95],[.05,.05,2.1]])
     eye = torch.eye(4, device=K.device)
     scan = _project(sites, K, eye, 16, 16)[0]
@@ -159,7 +162,7 @@ def preflight(model, backend):
     if not accum.isfinite().all() or not (accum[2] > 0).any():
         raise RuntimeError("Depth fusion GPU check failed")
     check_surface(K, backend, model.streamed)
-    print("Continuous RGB and depth gradients, scan projection, fusion and mesh gradients passed", flush=True)
+    print("NHT RGB and depth gradients, scan projection, fusion and mesh gradients passed", flush=True)
 
 
 def setup(a, data):

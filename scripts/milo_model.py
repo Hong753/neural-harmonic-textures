@@ -71,6 +71,9 @@ class MiloModel(nn.Module):
         self.shader = shader.requires_grad_(False).eval()
         for key, value in base.items():
             self.register_buffer("base_" + key, value)
+        self._init_geometry(frame)
+
+    def _init_geometry(self, frame):
         for key in ("rotation", "shift", "inverse_quat"):
             self.register_buffer(key, self.base_means.new_tensor(frame[key]), persistent=False)
         self.unit = float(frame["scale"])
@@ -99,6 +102,14 @@ class MiloModel(nn.Module):
 
     @torch.no_grad()
     def attach(self, indices):
+        self._attach_field(indices)
+        n = len(indices)
+        self.displacement = nn.Parameter(self.base_means.new_zeros(n, 3))
+        self.log_stretch = nn.Parameter(self.base_means.new_zeros(n, 3))
+        self.spin = nn.Parameter(self.base_means.new_zeros(n, 3))
+
+    @torch.no_grad()
+    def _attach_field(self, indices):
         if (indices.ndim != 1 or not len(indices) or indices.dtype != torch.long
                 or indices.min() < 0 or indices.max() >= self.count
                 or len(torch.unique(indices)) != len(indices)):
@@ -106,9 +117,6 @@ class MiloModel(nn.Module):
         self.selected = indices
         self.site_factor = None
         n = len(indices)
-        self.displacement = nn.Parameter(self.base_means.new_zeros(n, 3))
-        self.log_stretch = nn.Parameter(self.base_means.new_zeros(n, 3))
-        self.spin = nn.Parameter(self.base_means.new_zeros(n, 3))
         self.field = nn.Parameter(self.base_means.new_zeros(9*n))
         self.target = torch.zeros_like(self.field)
         self.confidence = torch.zeros_like(self.field)
