@@ -75,3 +75,22 @@ All new files live under `/data/3dgs_outputs/<scene>/nht/joint_milo_layout_128k`
 - `mesh.ply` uses original COLMAP coordinates and vertex colors from visible training photos. View-dependent neural appearance stays in `final.pt`.
 
 An 80 GB A100 per trainer is the target. Full-scale memory and timing have not been verified. TetGen runs on the host, and large builds share a lock in the same checkout. Allow space for the initial snapshot, a rolling Adam checkpoint, its atomic replacement and the final mesh. If necessary, lower both `--pivot-gaussians` and `--max-pivot-gaussians` in a fresh output directory and repeat those settings on resume.
+
+## Final trajectory videos
+
+Use one terminal per scene in the server checkout with `nht-a100` activated. Choose a free GPU for each command. FFmpeg with libx264 and ffprobe must be on the path.
+
+```bash
+python -u scripts/render_joint_trajectories.py orange4f --gpu 4
+python -u scripts/render_joint_trajectories.py orange_office --gpu 5
+```
+
+Each command reads only the joint run's completed 128k `final.pt` for the model. The exporter extracts the full MILo surface once and uses the viewer's clay shading. It verifies the camera files against the training hashes and passes identical camera poses and intrinsics to NHT and the mesh. All panels render at native camera resolution before downsampling to a maximum width of 1280 pixels each.
+
+The default output directory is `/data/3dgs_outputs/<scene>/nht/joint_milo_layout_128k/trajectory_videos/`.
+
+- `<scene>_recorded.mp4` shows GT, NHT and the shaded mesh across all registered photos, including held-out views. Add `--no-gt` for two panels.
+- `<scene>_novel.mp4` shows NHT and the shaded mesh along the seeded explore tour, with the same frame count as the recorded path. The exporter uses the old Continuous camera transform from `probe.json` if present. Otherwise it generates a new path in centered metric coordinates using the same seed 42, offset multiplier 1.25 and 35° angle limit. Off-track paths can pass through obstacles.
+- Each movie has a first-frame PNG and a JSON record. Videos use 10 fps, so Orange 4F runs for 353.9 seconds and Orange Office for 318 seconds. A completed movie is published after checking its dimensions, frame count and timing.
+
+To export a single path, use `--path recorded` or `--path novel`. Rerunning skips completed matching movies. Use `--out` to keep a separate version, for example when changing `--panel-width` or `--crf`. A moved capture can be supplied with `--source`, and a different run directory with `--run`.
