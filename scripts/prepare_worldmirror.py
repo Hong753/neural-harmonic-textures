@@ -116,6 +116,11 @@ def predict_group(model, cameras, ids, targets, points, side):
     conf = np.asarray(pred["confidence"], dtype=np.float32)
     if z.shape != (len(ids), *photos[0].shape[:2]) or n.shape != (*z.shape, 3) or conf.shape != z.shape:
         raise ValueError("Unexpected WorldMirror output shape")
+    normal_conf = pred.get("normal_confidence")
+    if normal_conf is not None:
+        normal_conf = np.asarray(normal_conf, dtype=np.float32)
+        if normal_conf.shape != z.shape:
+            raise ValueError("Unexpected WorldMirror normal confidence shape")
     length = np.linalg.norm(n, axis=-1)
     valid = (np.isfinite(z) & (z > 0) & np.isfinite(length) & (length > 1.e-5)
              & np.isfinite(conf) & (conf > 0))
@@ -145,6 +150,10 @@ def predict_group(model, cameras, ids, targets, points, side):
                       depth_confidence=np.where(mask, conf[j][grid], 0.).astype(np.float32),
                       group_scale=np.float64(scale), scale_strict_views=np.int32(len(good)),
                       scale_fallback_views=np.int32(len(weak)), joint_camera_indices=np.array(ids, np.int32))
+        # Optional per-map field. Resuming an older export keeps completed maps intact.
+        if normal_conf is not None:
+            score = normal_conf[j][grid]
+            arrays["normal_confidence"] = np.where(mask & np.isfinite(score) & (score > 0), score, 0.)
         yield i, arrays
 
 

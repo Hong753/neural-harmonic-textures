@@ -58,6 +58,17 @@ class JointModel(MiloModel):
     def splats(self):
         return self.gaussians
 
+    @torch.no_grad()
+    def measurements(self, data, views, sites, *, rows=None):
+        target, weight = super().measurements(data, views, sites)
+        # The first fusion has zero prior confidence. Partial refreshes must
+        # never overwrite real observations from an earlier camera batch.
+        if hasattr(self, "plane_anchors") and (rows is not None or not self.confidence.any()):
+            from joint_wm_field import supplement
+            owners = self.selected if rows is None else rows
+            return supplement(self, data, owners, sites, target, weight)
+        return target, weight
+
     def field_optimizer(self):
         group = dict(params=[self.field], name="field", lr=.015, initial_lr=.015)
         return torch.optim.Adam([group], eps=1e-9, fused=self.field.is_cuda)
@@ -116,6 +127,10 @@ def save(a, data, run, config):
                  live_shader=model.shader.state_dict(), growth=_growth_state(run.growth),
                  cpu_rng=torch.get_rng_state(),
                  gpu_rng=torch.cuda.get_rng_state(data.device) if model.base_means.is_cuda else None)
+    if config.get("wm_spawn"):
+        anchors = getattr(model, "plane_anchors", None)
+        state["plane_anchors"] = anchors if anchors is not None else model.base_means.new_empty(0, 6)
+        state["plane_start"] = model.count - len(state["plane_anchors"])
     if done < a.steps:
         state.update(optimizers={k: opt.state_dict() for k, opt in run.opts.items()},
                      decoder=run.decoder.state_dict(), field=run.field.state_dict() if run.field else None)
@@ -138,6 +153,16 @@ def restore(a, data, path, config):
 
     base = {k[5:]: load(k) for k in saved if k.startswith("base_")}
     model = JointModel(base, create_shader(ck["shader"], data.device), ck["shader"], ck["frame"])
+    if config.get("wm_spawn"):
+        anchors = ck.get("plane_anchors")
+        if (not torch.is_tensor(anchors) or anchors.ndim != 2 or anchors.shape[1] != 6
+                or len(anchors) > model.count or model.count-len(anchors) != ck.get("plane_start")
+                or (len(anchors) and done < a.spawn_early[0])):
+            raise ValueError("Checkpoint is missing valid plane anchors for the spawned Gaussian rows")
+        if len(anchors):
+            from joint_wm_field import register
+            rows = torch.arange(ck["plane_start"], model.count, device=data.device)
+            register(model, rows, anchors.to(data.device, copy=True))
     model.shader.load_state_dict(ck["live_shader"])
     ema = {k: load("shader." + k) for k, _ in model.shader.named_parameters()}
     opts, shader = make_optimizers(model.gaussians, model.shader, data.scene_scale * model.unit)

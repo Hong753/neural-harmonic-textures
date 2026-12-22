@@ -17,7 +17,7 @@ from tqdm import tqdm
 import joint_model as training
 from joint_init import shader_config
 from joint_layout import Layout, resolve_root
-from joint_losses import WEIGHTS, joint_loss
+from joint_losses import WEIGHTS, WM_WEIGHT, joint_loss
 import joint_sdf
 import milo_evaluate
 from milo_growth import grow, rebuild
@@ -35,6 +35,9 @@ def arguments(argv=None):
     p.add_argument("--source", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--plane-cache", type=Path, help="Parent of the SAM 3 and PixelwisePlanarity exports")
+    p.add_argument("--wm-spawn", action="store_true", default=argparse.SUPPRESS,
+                   help="Use WorldMirror normals and add Gaussians in verified structural gaps")
+    p.add_argument("--worldmirror", type=Path, help="Override the full training-view WorldMirror export")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--pivot-gaussians", type=int, default=2_000_000)
@@ -46,6 +49,15 @@ def arguments(argv=None):
                    grow_count=500_000, growth_views=256, fusion_views=0, refresh_views=256,
                    refresh_every=8000, triangulator="tetgenpy", paint_views=256)
     a = p.parse_args(argv)
+    if getattr(a, "wm_spawn", False):
+        a.geometry = 15_000
+        # Warm up normal supervision before the first coverage pass. Once mesh
+        # owners exist, append only and align births with the four pivot updates.
+        a.spawn_early = [18_000, 24_000, 30_000, 36_000, 42_000]
+        a.spawn_late = [a.mesh + j*a.grow_every for j in range(1, 5)]
+        a.early_limit, a.late_limit = 131_072, 65_536
+    elif a.worldmirror is not None:
+        p.error("--worldmirror requires --wm-spawn")
     a.source, a.output = [q.expanduser().resolve() for q in (a.source, a.output)]
     if a.output.is_relative_to(a.source) or a.source.is_relative_to(a.output):
         p.error("Use separate source and output directories")
@@ -55,10 +67,13 @@ def arguments(argv=None):
 
 
 def configuration(a, data, layout):
-    ignore = {"source", "output", "plane_cache", "resume", "save_every", "no_lpips"}
+    ignore = {"source", "output", "plane_cache", "worldmirror", "resume", "save_every", "no_lpips"}
+    weights = dict(WEIGHTS, plane_sdf=.005)
+    if getattr(a, "wm_spawn", False):
+        weights.update(wm_normal=WM_WEIGHT)
     return dict(version=1, streamed=True, initialization="all_native_points3D",
                 train_views=len(data.train), val_views=len(data.val), inputs=data.identity,
-                layout=layout.identity, weights=dict(WEIGHTS, plane_sdf=.005),
+                layout=layout.identity, weights=weights,
                 **{k: v for k, v in vars(a).items() if k not in ignore})
 
 
@@ -101,7 +116,7 @@ def phase(a, step):
     if step < a.geometry:
         return "continuous"
     if step < a.mesh:
-        return "lidar_layout"
+        return "lidar_wm" if getattr(a, "wm_spawn", False) else "lidar_layout"
     return "joint" if step < a.color else "color"
 
 
@@ -150,9 +165,23 @@ def optimize(a, run, frame, layout):
     return {k: v.detach() for k, v in terms.items()}, nf
 
 
+def spawn_pass(a, train, step):
+    """Disjoint interleaved passes over training cameras, reproducible on resume."""
+    if not getattr(a, "wm_spawn", False):
+        return None
+    if step in a.spawn_early:
+        return train[a.spawn_early.index(step)::len(a.spawn_early)], a.early_limit
+    if step in a.spawn_late:
+        subset = train[a.spawn_late.index(step)::len(a.spawn_late)]
+        if len(subset) > a.growth_views:
+            subset = [subset[j] for j in np.linspace(0, len(subset)-1, a.growth_views, dtype=int)]
+        return subset, a.late_limit
+    return None
+
+
 @torch.no_grad()
 def refine(a, run, data, layout):
-    """Resize Gaussians only before deriving mesh ownership. Preserve all existing field rows."""
+    """Freeze row identities before spawning. Never reorder or delete a live mesh owner."""
     model, step = run.model, run.done
     if a.fixed < step < a.geometry and (step-a.fixed) % a.refine_every == 0:
         runner = SimpleNamespace(splats=model.gaussians, optimizers=run.opts)
@@ -160,6 +189,25 @@ def refine(a, run, data, layout):
         log(a, step=step, refinement=run.growth.metadata())
     if step == a.geometry:
         run.growth = None
+    event = spawn_pass(a, data.train, step)
+    if event is not None and len(event[0]):
+        from joint_plane_spawn import spawn
+        from joint_wm_field import register
+        if run.growth is not None or step >= a.color:
+            raise RuntimeError("Plane spawning requires stable Gaussian row IDs during geometry training")
+        indices, limit = event
+        count = model.count
+        rows, stats, planes = spawn(run, data, layout, indices, limit, a.seed+step)
+        if model.count != count + len(rows):
+            raise RuntimeError("Plane spawning must only append new Gaussian rows")
+        if len(rows):
+            register(model, rows, planes)
+        log(a, step=step, plane_spawn=stats, spawned_gaussians=len(rows), gaussians=model.count)
+        counts = ", ".join(f"{name} {n:,}" for name, n in stats["by_class"].items())
+        tqdm.write(f"Step {step:,} · {len(indices):,} camera probes · "
+                   f"{stats['deficit_pixels']:,} undercovered pixels · "
+                   f"{len(rows):,} new plane Gaussians ({counts}) · {model.count:,} total")
+        del rows, planes
     if step < a.mesh or step > a.color:
         return
     elapsed = step - a.mesh
@@ -167,7 +215,13 @@ def refine(a, run, data, layout):
     if not elapsed:
         print(f"Building MILo from {model.count:,} live NHT Gaussians", flush=True)
         owners = select(*model.metric(), model.base_opacities.sigmoid(), data, a.pivot_gaussians, a.seed)
+        anchored = hasattr(model, "plane_anchors")
+        if anchored:
+            from joint_wm_field import prioritize, site_factors
+            owners = prioritize(model, owners, min(model.count, a.pivot_gaussians), initial=True)
         model.attach(owners)
+        if anchored:
+            model.site_factor = site_factors(model, owners, model.factor)
         model.fuse(data, views=a.fusion_views, initial=True)
         run.field = model.field_optimizer()
     elif step < a.color:
@@ -180,6 +234,10 @@ def refine(a, run, data, layout):
         stats = dict(step=step, pivot_owners=len(model.selected), sites=len(model.field),
                      tetrahedra=len(model.cells), gaussians=model.count,
                      observed_fraction=float((model.confidence > 0).float().mean()))
+        if hasattr(model, "plane_anchors"):
+            stats["spawned_owners"] = int((model.selected >= model._plane_start).sum())
+            tqdm.write(f"Step {step:,} · {stats['spawned_owners']:,} spawned Gaussians "
+                       f"own mesh pivots out of {len(model.plane_anchors):,} spawned")
         if not elapsed:
             vertices, faces = model.mesh()
             stats.update(vertices=len(vertices), faces=len(faces))
@@ -248,7 +306,8 @@ def run(a, data, layout, path):
             log(a, step=done, phase=phase(a, step), image=data.names[i], gaussians=model.count,
                 pivot_owners=len(model.selected), view_faces=faces, **vals,
                 peak_gib=torch.cuda.max_memory_allocated(data.device)/2**30 if model.base_means.is_cuda else None)
-        if done % a.save_every == 0 or (milestone and done != 1) or done == a.mesh-1:
+        if (done % a.save_every == 0 or (milestone and done != 1) or done == a.mesh-1
+                or spawn_pass(a, data.train, done) is not None):
             training.save(a, data, state, config)
         if done < a.steps and ((milestone and done != 1) or done % 4000 == 0):
             evaluate(a, data, state)
@@ -278,7 +337,14 @@ def main():
         root = mask_root(a)
         print(f"Building wall, floor and ceiling targets from {root} and native LiDAR", flush=True)
         data = LidarData(a.source, a.output/"scan", torch.device("cuda", 0))
-        layout = Layout(data, root, a.output/"layout")
+        normals = None
+        if getattr(a, "wm_spawn", False):
+            from joint_wm_normals import Normals, resolve_cache
+            cache = resolve_cache(Path("/data/3dgs_outputs") / a.scene, a.scene, a.source, a.worldmirror)
+            normals = Normals(data, cache)
+            print("WorldMirror normals + metric LiDAR planes · spawn checks at updates "
+                  + ", ".join(str(x) for x in a.spawn_early + a.spawn_late), flush=True)
+        layout = Layout(data, root, a.output/"layout", normals=normals)
         run(a, data, layout, path)
 
 

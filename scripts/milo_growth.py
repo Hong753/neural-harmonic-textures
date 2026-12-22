@@ -122,13 +122,18 @@ def grow(model, optimizer, data, a, step, layout=None):
         return 0
     options = {} if layout is None else {"layout": layout}
     rows = choose(model, data, limit, a.growth_views, a.seed+step, **options)
+    anchored = hasattr(model, "plane_anchors")
+    if anchored:
+        from joint_wm_field import prioritize, site_factors
+        rows = prioritize(model, rows, limit)
     if not len(rows):
         return 0
     factor = (model.count / (n + len(rows))) ** (1./3.)
-    sites = model.candidate_sites(rows, factor)
+    factors = site_factors(model, rows, factor) if anchored else factor
+    sites = model.candidate_sites(rows, factors)
     # Match the initial fusion coverage. A uniformly spaced partial refresh
     # can miss all cameras looking into a small room.
-    target, weight = model.measurements(data, a.fusion_views, sites)
+    target, weight = model.measurements(data, a.fusion_views, sites, **({"rows": rows} if anchored else {}))
     values, seen = target.reshape(-1, 9), weight.reshape(-1, 9) > 0
     # Require actual evidence close to the surface and at least one free
     # sample. Never insert a completely unobserved, all-interior box.
@@ -138,6 +143,8 @@ def grow(model, optimizer, data, a, step, layout=None):
     if added:
         append(model, optimizer, rows[keep], factor, values[keep].reshape(-1),
                weight.reshape(-1, 9)[keep].reshape(-1))
+        if anchored:
+            model.site_factor[-added:] = factors[keep]
     print(f"Step {step:,} · added {added:,}/{len(rows):,} candidates after depth fusion · "
           f"{len(model.selected):,} mesh Gaussians · {model.count:,} RGB Gaussians", flush=True)
     return added

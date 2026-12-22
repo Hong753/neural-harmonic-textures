@@ -10,6 +10,8 @@ from nht_prior_depth_render import depth_normals
 
 
 WEIGHTS = dict(MILO_WEIGHTS, scale=.005, plane_distance=.2, plane_normal=.04)
+# Optional, kept separate so existing scratch run configurations remain valid.
+WM_WEIGHT = .025
 _GEOMETRY = ("lidar_depth", "lidar_normal", "plane_distance", "plane_normal")
 _MESH = ("depth", "normal", "erosion", "interior", "free_space", "anchor")
 
@@ -52,24 +54,57 @@ def _layout_targets(layout, K, scan, g, gs_valid, m, mesh_valid):
     return ref, n, torch.where(ok & interior, w.clamp(max=1), 0.), incidence
 
 
+@torch.no_grad()
+def _plane_weights(z, valid, ref, weight, normal_valid=None):
+    # Keep every pixel of the normal stencil inside the eligible patch,
+    # even across an invalid pixel or a missing triangle.
+    support = valid & (weight > 0) & ((z - ref).abs() < .08 + .02*ref)
+    interior = F.max_pool2d((~support)[None].float(), 3, 1, 1)[0] == 0
+    if normal_valid is not None:
+        interior &= normal_valid
+    count = interior.sum()
+    # Preserve the absolute evidence confidence. A tiny or uncertain
+    # mask should have less influence than a fully supported surface.
+    divisor = count.float().clamp_min(max(1., .01*z.numel()))
+    return weight * interior, divisor, count
+
+
 def _plane_terms(z, normal, valid, normal_valid, planes):
     """Measure signed point-to-plane error (metres) and angular mismatch."""
     ref, ref_normal, weight, incidence = planes
-    with torch.no_grad():
-        # Keep every pixel of the normal stencil inside the eligible patch,
-        # even across an invalid pixel or a missing triangle.
-        support = valid & (weight > 0) & ((z - ref).abs() < .08 + .02*ref)
-        interior = F.max_pool2d((~support)[None].float(), 3, 1, 1)[0] == 0
-        w = weight * interior
-        count = interior.sum()
-        # Preserve the absolute evidence confidence. A tiny or uncertain
-        # mask should have less influence than a fully supported surface.
-        divisor = count.float().clamp_min(max(1., .01*z.numel()))
+    w, divisor, count = _plane_weights(z, valid, ref, weight)
     # X(z) = z*r, so n dot (X(z)-X(ref)) = (z-ref)*(n dot r).
     distance = F.smooth_l1_loss((z-ref)*incidence, torch.zeros_like(ref),
                                 beta=.005, reduction="none")
     angle = _normal_error(normal, ref_normal)
     return ((distance*w).sum()/divisor, (angle*w*normal_valid).sum()/divisor, count)
+
+
+@torch.no_grad()
+def _wm_targets(layout, planes, scan_normal, scan_n):
+    """Orient WorldMirror with the LiDAR plane and veto conflicting returns."""
+    ref, plane_normal, weight, _ = planes
+    n, w = layout["wm_normal"].float(), layout["wm_weight"].float()
+    if n.shape != plane_normal.shape or w.shape != ref.shape:
+        raise ValueError("Expected aligned camera-space WorldMirror normal and weight")
+    ok = (weight > 0) & w.isfinite() & (w > 0) & n.isfinite().all(-1)
+    ok &= (n.square().sum(-1) > .25)
+    n = F.normalize(torch.where(ok[..., None], n, 0.), dim=-1)
+    dot = (n * plane_normal).sum(-1)
+    n = n * dot.sign()[..., None]
+    ok &= dot.abs() >= .94  # within ~20 degrees of the structural plane
+    ok &= ~scan_n | ((n * F.normalize(scan_normal, dim=-1)).sum(-1) >= .90)
+    return ref, n, torch.where(ok, w.clamp_max(1.) * weight, 0.)
+
+
+def _wm_terms(z, normal, valid, normal_valid, targets):
+    ref, n, weight = targets
+    w, divisor, count = _plane_weights(z, valid, ref, weight, normal_valid)
+    # Pseudo-Huber on the unit-vector chord with a ~14 degree transition.
+    # Use the rationalized form for precision at small angular residuals.
+    error = _normal_error(normal, n)
+    robust = 2 * error / (1. + torch.sqrt(1. + 2 * error / .25**2))
+    return (robust * w).sum()/divisor, count
 
 
 def joint_loss(rgb, frame, raw, *, geometry_weight=0., depth=None, alpha=None,
@@ -79,6 +114,8 @@ def joint_loss(rgb, frame, raw, *, geometry_weight=0., depth=None, alpha=None,
 
     Use camera Z in metres and camera-facing normal vectors. The input layout
     weight must be zero outside verified wall, floor and ceiling interiors.
+    Optional wm_normal and wm_weight supply independent camera-space
+    orientations and confidence on those interiors. LiDAR sets metric depth.
     Gaussian and mesh geometry receive separate gradients. All eligibility
     masks and targets are detached.
     """
@@ -89,6 +126,11 @@ def joint_loss(rgb, frame, raw, *, geometry_weight=0., depth=None, alpha=None,
         raise ValueError("Expected aligned HxWx3 RGB images")
     rgb = rgb.float()
     terms = dict.fromkeys((*WEIGHTS, "plane_pixels", "mesh_plane_pixels"), rgb.new_zeros(()))
+    use_wm = layout is not None and "wm_normal" in layout
+    if layout is not None and use_wm != ("wm_weight" in layout):
+        raise ValueError("WorldMirror requires both wm_normal and wm_weight")
+    if use_wm:
+        terms.update(dict.fromkeys(("wm_normal", "wm_pixels", "mesh_wm_pixels"), rgb.new_zeros(())))
     terms["rgb"] = .8 * (rgb - photo).abs().mean() + .2 * (1. - ssim(rgb, photo))
     if not color_only:
         terms["scale"] = raw["scales"].exp().mean()
@@ -139,12 +181,22 @@ def joint_loss(rgb, frame, raw, *, geometry_weight=0., depth=None, alpha=None,
 
     if layout is not None and geometry_weight:
         planes = _layout_targets(layout, K, scan, g, gs_valid, m, mesh_valid)
+        opaque = gs_valid & (alpha >= .5)
         terms["plane_distance"], terms["plane_normal"], terms["plane_pixels"] = _plane_terms(
-            g, gn, gs_valid & (alpha >= .5), gs_n, planes)
+            g, gn, opaque, gs_n, planes)
         if mesh_weight:
             distance, angle, terms["mesh_plane_pixels"] = _plane_terms(m, mn, mesh_valid, mesh_n, planes)
             terms["plane_distance"] += mesh_weight * distance
             terms["plane_normal"] += mesh_weight * angle
+        if use_wm:
+            wm = _wm_targets(layout, planes, scan_normal, scan_n)
+            loss, terms["wm_pixels"] = _wm_terms(g, gn, opaque, gs_n, wm)
+            if mesh_weight:
+                mesh_loss, terms["mesh_wm_pixels"] = _wm_terms(
+                    m, mn, mesh_valid, mesh_n & _smooth(m), wm)
+                loss = loss + mesh_weight * mesh_loss
+            terms["wm_normal"] = loss / (1. + mesh_weight)
+            total = total + geometry_weight * WM_WEIGHT * terms["wm_normal"]
 
     # As mesh constraints ramp in, preserve the total supervision weight.
     for key in _GEOMETRY:

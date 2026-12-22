@@ -74,7 +74,7 @@ class WorldMirror:
 
     @torch.inference_mode()
     def __call__(self, rgb, K, c2w):
-        """Return camera Z, camera normals and raw depth confidence, zero where invalid.
+        """Return camera Z, camera normals and separate raw confidence scores.
 
         The network normalizes pose translations internally. Recover metric scale
         for the group externally from LiDAR. Confidence is a score, not a probability.
@@ -122,9 +122,14 @@ class WorldMirror:
                  & torch.isfinite(confidence) & (confidence > 0))
         if "depth_mask" in pred:  # Upstream model mask is probability of non-sky.
             valid &= field("depth_mask") > 0.5
-        return {
+        result = {
             "depth": torch.where(valid, depth, 0).cpu().numpy(),
             "normal": torch.where(valid[..., None], normal / length[..., None].clamp_min(1e-6),
                                   0).cpu().numpy(),
             "confidence": torch.where(valid, confidence, 0).cpu().numpy(),
         }
+        if "normals_conf" in pred:
+            score = field("normals_conf")
+            result["normal_confidence"] = torch.where(
+                valid & torch.isfinite(score) & (score > 0), score, 0).cpu().numpy()
+        return result

@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from test_milo_losses import sample
-from joint_losses import WEIGHTS, joint_loss
+from joint_losses import WEIGHTS, WM_WEIGHT, joint_loss
 from milo_losses import loss_terms
 
 
@@ -119,4 +119,101 @@ def test_reject_misaligned_camera_or_absent_field():
         joint_loss(**dict(b, target=None))
     b["layout"]["normal"] = b["layout"]["normal"][:-1]
     with pytest.raises(ValueError, match="aligned camera"):
+        joint_loss(**b)
+
+
+def add_wm(b, confidence=1.):
+    n = b["layout"]["normal"].clone()
+    n[..., 0], n[..., 2] = .28, -.96
+    b["layout"].update(wm_normal=n, wm_weight=torch.full_like(b["depth"], confidence))
+
+
+@pytest.mark.parametrize("mesh", [0., .4, 1.])
+def test_wm_adds_only_normal_supervision_with_detached_targets_and_ramps(mesh):
+    b = dict(case(), geometry_weight=.6, mesh_weight=mesh)
+    before = joint_loss(**b)
+    assert not any("wm" in key for key in (*WEIGHTS, *before))
+    add_wm(b)
+    b["alpha"].requires_grad_()
+    for t in b["layout"].values():
+        t.requires_grad_()
+    t = joint_loss(**b)
+    assert t.keys() - before.keys() == {"wm_normal", "wm_pixels", "mesh_wm_pixels"}
+    assert t["wm_pixels"] > 0 and (t["mesh_wm_pixels"] > 0) == bool(mesh)
+    assert 0 < t["wm_normal"] < .04  # robustified 1 - cos(theta)
+    torch.testing.assert_close(t["total"], before["total"] + .6 * WM_WEIGHT * t["wm_normal"])
+    for key in before.keys() - {"total"}:
+        torch.testing.assert_close(t[key], before[key])
+    t["wm_normal"].backward()
+    # Depth gradients come from the GS stencil only. The mesh uses actual normals.
+    m, mn, _ = b["surface"]
+    assert b["depth"].grad.abs().sum() > 0 and m.grad is None
+    assert mn.grad.abs().sum() > 0 if mesh else mn.grad is None
+    assert all(x.grad is None for x in (*b["layout"].values(), b["alpha"], b["rgb"]))
+
+
+def test_wm_honors_confidence_sign_and_mesh_ramp_without_per_pixel_lidar():
+    b = case()
+    b["frame"]["lidar"].zero_()
+    add_wm(b)
+    # Make the mesh match the target exactly so only the GS term remains.
+    with torch.no_grad():
+        b["surface"][1].copy_(b["layout"]["wm_normal"])
+    original = joint_loss(**dict(b, mesh_weight=0.))
+    assert original["wm_normal"] > 0
+    b["layout"]["wm_weight"].fill_(.4)
+    b["layout"]["wm_normal"].neg_()
+    t = joint_loss(**dict(b, mesh_weight=.5))
+    torch.testing.assert_close(t["wm_normal"], original["wm_normal"] * .4 / 1.5)
+
+
+@pytest.mark.parametrize("reject", ["scan", "gs", "mesh", "scan_normal", "wm_normal",
+                                    "wm_weight", "off_plane", "edge"])
+def test_wm_gates_occlusions_edges_and_disagreement_before_stencil(reject):
+    b = case()
+    add_wm(b)
+    col = 8
+    with torch.no_grad():
+        if reject in {"scan", "gs", "mesh"}:
+            {"scan": b["frame"]["lidar"], "gs": b["depth"],
+             "mesh": b["surface"][0]}[reject][:, col] = 1.
+        elif reject in {"scan_normal", "wm_normal"}:
+            n = b["frame"]["normal"] if reject == "scan_normal" else b["layout"]["wm_normal"]
+            n[:, col] = torch.tensor([0., 1., 0.])
+        elif reject == "edge":
+            b["layout"]["normal"][:, col] = torch.tensor([-.28, 0., -.96])
+        elif reject == "off_plane":
+            b["layout"]["weight"][:, col] = 0.
+        else:
+            b["layout"]["wm_weight"][:, col] = 0.
+    t = joint_loss(**b)
+    t["wm_normal"].backward()
+    for x in (b["depth"], b["surface"][1]):
+        assert x.grad.isfinite().all() and x.grad.abs().sum() > 0
+        assert not x.grad[:, col].any()
+
+
+def test_empty_and_nonfinite_wm_masks_are_inert():
+    b = case()
+    original = joint_loss(**b)
+    add_wm(b)
+    b["layout"]["wm_normal"][:, :5] = float("nan")
+    b["layout"]["wm_normal"][:, 5:9] = 0.
+    b["layout"]["wm_weight"][:, 9:] = float("inf")
+    t = joint_loss(**b)
+    assert all(v.ndim == 0 and v.isfinite() for v in t.values())
+    assert t["wm_normal"] == t["wm_pixels"] == t["mesh_wm_pixels"] == 0
+    torch.testing.assert_close(t["total"], original["total"])
+    t["wm_normal"].backward()
+    assert not b["depth"].grad.any() and not b["surface"][1].grad.any()
+
+
+def test_wm_requires_both_maps_on_native_camera_grid():
+    b = case()
+    add_wm(b)
+    b["layout"]["wm_weight"] = b["layout"]["wm_weight"][1:]
+    with pytest.raises(ValueError, match="aligned camera-space WorldMirror"):
+        joint_loss(**b)
+    del b["layout"]["wm_normal"]
+    with pytest.raises(ValueError, match="both wm_normal and wm_weight"):
         joint_loss(**b)
