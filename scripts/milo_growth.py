@@ -38,7 +38,7 @@ def rebuild(model, backend):
     with open(__file__, "rb") as gate:
         print("Waiting for the shared CPU triangulation slot", flush=True)
         fcntl.flock(gate, fcntl.LOCK_EX)
-        n = len(model.field)
+        n = model.site_count
         available = host_available()
         print(f"Building {n:,} sites · host available {available/2**30:.1f} GiB", flush=True)
         if n * 1400 > available:
@@ -49,8 +49,8 @@ def rebuild(model, backend):
         print(f"Triangulated in {time.monotonic()-start:.1f}s", flush=True)
 
 
-def growth_limit(model, requested):
-    """Constrain optional additions using observed peaks. Never discard existing sites."""
+def site_budget(model, requested):
+    """Limit sites for either kind of growth, using all installed sites."""
     if requested <= 0 or not model.selected.is_cuda:
         return max(0, requested)
     device = model.selected.device
@@ -59,15 +59,21 @@ def growth_limit(model, requested):
     # Include cached pages owned by this process. Leave 15% of the card for
     # larger views, temporary buffers and non-PyTorch allocations.
     usable = free + torch.cuda.memory_reserved(device) - .15 * total
-    gpu_limit = int(len(model.selected) * (usable / max(1, peak) - 1))
+    gpu_limit = int(model.site_count * (usable / max(1, peak) - 1))
     # Conservative TetGen working allowance per site. This is an estimate,
     # not a guarantee. The lock above prevents two simultaneous CPU builds.
     ram = host_available()
-    host_limit = int(ram // (9 * 1400)) - len(model.selected) if math.isfinite(ram) else requested
-    limit = max(0, min(requested, gpu_limit, host_limit))
-    print(f"Growth budget {limit:,}/{requested:,} · host available {ram/2**30:.1f} GiB · "
+    host_limit = int(ram // 1400) - model.site_count if math.isfinite(ram) else requested
+    density = max(8., len(model.cells) / max(1, model.site_count))
+    index_limit = int(.9 * (2**29-1) / density) - model.site_count
+    limit = max(0, min(requested, gpu_limit, host_limit, index_limit))
+    print(f"Site budget {limit:,}/{requested:,} · host available {ram/2**30:.1f} GiB · "
           f"CUDA free {free/2**30:.1f} GiB · PyTorch peak {peak/2**30:.1f} GiB", flush=True)
     return limit
+
+
+def growth_limit(model, requested):
+    return site_budget(model, 9 * requested) // 9
 
 
 @torch.no_grad()
@@ -92,6 +98,8 @@ def append(model, optimizer, rows, factor, target, weight):
         raise ValueError("Grow the current optimizer between updates with gradients cleared")
     for group in optimizer.param_groups:
         name = group["name"]
+        if name == "lidar_shift":
+            continue  # LiDAR sites change index in the grid, never in Adam.
         old = group["params"][0]
         extra = (torch.atanh(target.clamp(-.97, .97)) if name == "field"
                  else old.new_zeros((size, *old.shape[1:])))
@@ -109,6 +117,7 @@ def append(model, optimizer, rows, factor, target, weight):
     model.site_factor = torch.cat((factors, factors.new_full((size, 1), factor)))
     model.selected = torch.cat((model.selected, rows))
     model.topology = None
+    model.lidar_links = None
     model.cells = model.cells.new_empty((0, 4))
 
 

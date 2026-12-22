@@ -34,7 +34,7 @@ def test_overlay_legend_and_following():
             else:
                 route.fulfill(path=HTML)
 
-        def publish(step, spawn=None):
+        def publish(step, spawn=None, refinement=None):
             modes = [("texture", "NHT RGB")]
             if spawn:
                 modes.extend([("plane_activity", "Plane activity"), ("plane_gaps", "Undercovered planes"),
@@ -43,6 +43,10 @@ def test_overlay_legend_and_following():
                 dict(id=f"{kind}{step}", name=f"Latest · {name}", kind=f"latest/{kind}",
                      step=step, **({"spawn": dict(earliest=18000, **spawn)} if kind != "texture" else {}))
                 for kind, name in modes]
+            if refinement:
+                catalog["models"].append(dict(id=f"lidar{step}", name="Latest · LiDAR refinement",
+                                               kind="latest/lidar_refinement", step=step,
+                                               refinement=refinement))
             page.evaluate("refresh()")
 
         page.route("http://localhost:8106/**", endpoint)
@@ -85,5 +89,16 @@ def test_overlay_legend_and_following():
         publish(36000, dict(total=151, recent=None, step=36000))
         assert "All spawns" in legend.inner_text()
         assert "Latest count unavailable" in legend.inner_text()
+        spawn = dict(total=151, recent=0, step=42000)
+        publish(57000, spawn, dict(total=1840, recent=95))
+        page.select_option("#a", "lidar57000")
+        assert legend.locator(".badge").all_text_contents() == ["A", "B"]
+        assert "Earlier pairs" in legend.inner_text() and "Latest pairs" in legend.inner_text()
+        assert "1,840 LiDAR pairs · 3,680 mesh sites across scene · 95 added last pass" in legend.inner_text()
+        assert page.evaluate("document.body.scrollWidth <= window.innerWidth")
+        publish(69000, spawn, dict(total=1840, recent=0))
+        assert page.locator("#a").input_value() == "lidar69000"
+        assert "Latest pairs" not in legend.inner_text()
+        assert "0 added last pass" in legend.inner_text()
         assert not errors
         browser.close()

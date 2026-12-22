@@ -33,6 +33,17 @@ def _compare(z, scan):
     return torch.cat((scan_counts(z, scan), gap.sum().reshape(1))), gap
 
 
+def _covered_gaps(scan, depth, opacity, gap):
+    """How much measured geometry is missing even where splats match the scan?"""
+    covered = (scan > 0) & (opacity >= .65) & (depth > 0) & ((depth-scan).abs() <= .03)
+    return torch.stack((covered.sum(), (covered & gap).sum()))
+
+
+def _covered_stats(counts):
+    total, missing = counts.tolist()
+    return dict(covered_returns=total, missing=missing, gap_fraction=missing/total if total else None)
+
+
 def _preview(path, gt, rgb, normal, valid, gap):
     normals = torch.where(valid[..., None], .5 + .5*normal, 0.)
     overlay = torch.where(gap[..., None], gt.new_tensor([1., .04, .08]), gt * .55)
@@ -66,7 +77,7 @@ def _evaluate(a, data, model, step):
     vertices, faces = model.mesh()
     raw = model.splats()
     metric = _lpips(data.device) if final and not a.no_lpips else None
-    metrics, counts = [], []
+    metrics, counts, covered = [], [], []
     desc = "All held-out views" if final else "Validation sample"
     for i in tqdm(indices, desc=desc, leave=False):
         frame = data.frame(i, supervision=False)
@@ -83,6 +94,7 @@ def _evaluate(a, data, model, step):
         gs_counts, _ = _compare(torch.where(gs_hit, depth, 0.), scan)
         mesh_counts, gap = _compare(torch.where(mesh_hit, z, 0.), scan)
         counts.append(torch.stack((mesh_counts, gs_counts)))
+        covered.append(_covered_gaps(scan, depth, opacity, gap))
         mse = (rgb - gt).square().mean()
         row = dict(psnr=-10 * mse.clamp_min(1e-12).log10(), ssim=ssim(rgb, gt),
                    mesh_pixel_fraction=mesh_hit.float().mean(), gs_pixel_fraction=gs_hit.float().mean(),
@@ -95,20 +107,25 @@ def _evaluate(a, data, model, step):
 
     # Average image metrics per camera and weight geometric recall by return count.
     values, hits = torch.stack(metrics).cpu(), torch.stack(counts).cpu()
+    covered = torch.stack(covered).cpu()
     cameras = [dict(index=i, filename=data.names[i], **dict(zip(row, v.tolist())),
-                    mesh_scan=_scan_summary(c[0]), gs_scan=_scan_summary(c[1]))
-               for i, v, c in zip(indices, values, hits)]
+                    mesh_scan=_scan_summary(c[0]), gs_scan=_scan_summary(c[1]),
+                    mesh_gap_on_covered_gs=_covered_stats(g))
+               for i, v, c, g in zip(indices, values, hits, covered)]
     mesh, gs = hits.sum(0)
     stage = "val" if final else "val_subset"
     stem = f"{stage}_step{step-1}" if step else "val_initial"
     stats = dict(step=step, stage=stage, views=len(indices), vertices=len(vertices),
                  triangles=len(faces), num_GS=model.count, **dict(zip(row, values.mean(0).tolist())),
                  reference="Input LiDAR projected into held-out cameras",
-                 mesh_scan=_scan_summary(mesh), gs_scan=_scan_summary(gs))
+                 mesh_scan=_scan_summary(mesh), gs_scan=_scan_summary(gs),
+                 mesh_gap_on_covered_gs=_covered_stats(covered.sum(0)))
     if hasattr(model, "selected"):
-        stats.update(pivot_owners=len(model.selected), sites=len(model.field),
+        stats.update(pivot_owners=len(model.selected), sites=model.site_count,
                      tetrahedra=len(model.cells),
                      observed_fraction=(model.confidence > 0).float().mean().item())
+        if getattr(a, "adaptive_lidar", False):
+            stats.update(lidar_pairs=0 if model.lidar_pairs is None else len(model.lidar_pairs))
     if metric is not None:
         stats["lpips_net"] = "vgg"
     write_json(a.output / "stats" / f"{stem}_cameras.json", cameras)

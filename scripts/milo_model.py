@@ -12,6 +12,7 @@ from torch import nn
 import torch.nn.functional as F
 
 import milo_surface as surface
+import joint_lidar_pairs as pairs
 from nht_prior_depth_render import render_prior_depth
 from omega_model import create_shader
 import omega_transfer as continuous
@@ -84,6 +85,9 @@ class MiloModel(nn.Module):
         # Preserve the original extent of each existing pivot group as density
         # increases. Rescaling old groups would move the learned zero surface.
         self.register_buffer("site_factor", None)
+        self.register_buffer("lidar_pairs", None)
+        self.register_parameter("lidar_shift", None)
+        self.lidar_latest, self.lidar_links = 0, None
         self.streamed = False
         self.topology = None
 
@@ -157,9 +161,20 @@ class MiloModel(nn.Module):
         half_axes = (scales * (3.*factor)).clamp(.002, .12)
         return surface.pivots(means, half_axes / 3., quat)
 
-    def sites(self):
+    @property
+    def site_count(self):
+        return 9 * len(self.selected) + (0 if self.lidar_pairs is None else 2*len(self.lidar_pairs))
+
+    def gaussian_sites(self):
         factor = self.factor if self.site_factor is None else self.site_factor
         return self._box(*self.metric(active=True), factor)
+
+    def sites(self):
+        xyz, radii = self.gaussian_sites()
+        if self.lidar_pairs is None:
+            return xyz, radii
+        extra, support = pairs.sites(self.lidar_pairs)
+        return torch.cat((xyz, extra)), torch.cat((radii, support))
 
     def candidate_sites(self, rows, factor):
         mu = ((self.base_means[rows] - self.shift) @ self.rotation) / self.unit
@@ -167,8 +182,12 @@ class MiloModel(nn.Module):
         return self._box(mu, self.base_scales[rows].exp()/self.unit, quat, factor)
 
     def sdf(self):
-        # Positive on the camera side. Each selected Gaussian carries 9 values.
-        return torch.tanh(self.field)
+        # Keep signed values in the same order as the positions in sites().
+        sdf = torch.tanh(self.field)
+        if self.lidar_pairs is None:
+            return sdf
+        extra = pairs.signed(self.lidar_pairs, self.lidar_shift, self.lidar_band)
+        return torch.cat((sdf, extra))
 
     @torch.no_grad()
     def measurements(self, data, views, sites):
@@ -184,7 +203,7 @@ class MiloModel(nn.Module):
 
     @torch.no_grad()
     def fuse(self, data, views=0, *, initial=False):
-        measured, weight = self.measurements(data, views, self.sites())
+        measured, weight = self.measurements(data, views, self.gaussian_sites())
         if (measured.shape != self.field.shape or weight.shape != self.field.shape
                 or not torch.isfinite(measured).all() or not torch.isfinite(weight).all()
                 or not (weight > 0).any()):
@@ -200,7 +219,7 @@ class MiloModel(nn.Module):
             amount = torch.where(self.confidence > 0, .4 * weight, (weight > 0).float())
             self.target.lerp_(measured, amount)
             self.confidence.copy_(torch.maximum(weight, self.confidence))
-            refreshed = self.sdf().lerp(measured, amount)
+            refreshed = self.field.tanh().lerp(measured, amount)
             self.field.copy_(torch.where(amount > 0, torch.atanh(refreshed.clamp(-.97, .97)), self.field))
         print(f"Fused {int((weight > 0).sum()):,}/{len(weight):,} observed sites, "
               f"{int((self.field > 0).sum()):,} exterior", flush=True)
@@ -216,10 +235,11 @@ class MiloModel(nn.Module):
             self.topology = surface.prepare(self.cells, len(xyz))
         print(f"Delaunay graph refreshed with {len(self.cells):,} tetrahedra", flush=True)
 
-    def mesh(self, camera=None):
-        xyz, radii = self.sites()
+    def mesh(self, camera=None, *, field_data=None):
+        # Direct LiDAR losses reuse these exact tensors in the joint training pass.
+        xyz, radii, signed = (*self.sites(), self.sdf()) if field_data is None else field_data
         if self.streamed:
-            cells, signed = self.cells, self.sdf()
+            cells = self.cells
             if camera is not None:
                 from milo_cull import visible_cells
                 cells = visible_cells(xyz, cells, signed, *camera)
@@ -227,7 +247,7 @@ class MiloModel(nn.Module):
         else:
             if self.topology is None:
                 self.topology = surface.prepare(self.cells, len(xyz))
-            vertices, faces = surface.extract(xyz, self.topology, self.sdf(), radii)
+            vertices, faces = surface.extract(xyz, self.topology, signed, radii)
         if not len(faces) and camera is None:
             raise RuntimeError("No crossing triangles. Inspect LiDAR and Gaussian coverage.")
         return vertices, faces
@@ -283,9 +303,11 @@ class MiloModel(nn.Module):
         if "site_factor" in saved:
             m.site_factor = m.base_means.new_empty((len(m.selected), 1))
         m.cells = saved["cells"].to(device, copy=True)
-        state = {k: v for k, v in saved.items() if not k.startswith("base_") and k not in ("cells", "selected")}
+        state = {k: v for k, v in saved.items() if not k.startswith("base_")
+                 and k not in ("cells", "selected", *pairs._STATE)}
         result = m.load_state_dict(state, strict=False)
         expected = {"base_" + k for k in base} | {"selected", "cells"}
         if set(result.missing_keys) != expected or result.unexpected_keys:
             raise ValueError(f"Incompatible MILo checkpoint {result}")
+        pairs.restore_pairs(m, saved)
         return m

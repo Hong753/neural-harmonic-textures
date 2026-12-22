@@ -15,6 +15,8 @@ import torch
 from tqdm import tqdm
 
 import joint_model as training
+import joint_lidar_cells
+import joint_lidar_pairs
 from joint_init import shader_config
 from joint_layout import Layout, resolve_root
 from joint_losses import WEIGHTS, WM_WEIGHT, joint_loss
@@ -37,6 +39,10 @@ def arguments(argv=None):
     p.add_argument("--plane-cache", type=Path, help="Parent of the SAM 3 and PixelwisePlanarity exports")
     p.add_argument("--wm-spawn", action="store_true", default=argparse.SUPPRESS,
                    help="Use WorldMirror normals and add Gaussians in verified structural gaps")
+    p.add_argument("--adaptive-lidar", action="store_true", default=argparse.SUPPRESS,
+                   help="Add geometry-only sites to the tetrahedral grid at verified LiDAR defects")
+    p.add_argument("--lidar-pair-limit", type=int, default=argparse.SUPPRESS,
+                   help="Maximum new measurement pairs per adaptive pass (default 196608)")
     p.add_argument("--worldmirror", type=Path, help="Override the full training-view WorldMirror export")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--seed", type=int, default=42)
@@ -58,6 +64,18 @@ def arguments(argv=None):
         a.early_limit, a.late_limit = 131_072, 65_536
     elif a.worldmirror is not None:
         p.error("--worldmirror requires --wm-spawn")
+    if getattr(a, "adaptive_lidar", False):
+        if not getattr(a, "wm_spawn", False):
+            p.error("--adaptive-lidar requires --wm-spawn")
+        a.lidar_pair_limit = getattr(a, "lidar_pair_limit", 196608)
+        if not 1 <= a.lidar_pair_limit <= 196608:
+            p.error("--lidar-pair-limit must be in [1, 196608]")
+        # Use existing rebuilds. Avoid the four rounds that change the Gaussian
+        # prefix and leave 11k geometry updates after the last insertion.
+        a.lidar_passes = [s for s in range(a.mesh+a.rebuild_every, a.color-10000, a.rebuild_every)
+                          if s not in a.spawn_late]
+    elif hasattr(a, "lidar_pair_limit"):
+        p.error("--lidar-pair-limit requires --adaptive-lidar")
     a.source, a.output = [q.expanduser().resolve() for q in (a.source, a.output)]
     if a.output.is_relative_to(a.source) or a.source.is_relative_to(a.output):
         p.error("Use separate source and output directories")
@@ -71,6 +89,8 @@ def configuration(a, data, layout):
     weights = dict(WEIGHTS, plane_sdf=.005)
     if getattr(a, "wm_spawn", False):
         weights.update(wm_normal=WM_WEIGHT)
+    if getattr(a, "adaptive_lidar", False):
+        weights.update(joint_lidar_pairs.WEIGHTS)
     return dict(version=1, streamed=True, initialization="all_native_points3D",
                 train_views=len(data.train), val_views=len(data.val), inputs=data.identity,
                 layout=layout.identity, weights=weights,
@@ -147,10 +167,12 @@ def optimize(a, run, frame, layout):
         kw.update(depth=depth, alpha=alpha, layout=layout,
                   geometry_weight=min(1., (step+1-a.geometry)/a.ramp))
         if step >= a.mesh:
-            vertices, faces = model.mesh((K, pose, w, h))
+            xyz, radii = model.sites()
+            signed = model.sdf()
+            vertices, faces = model.mesh((K, pose, w, h), field_data=(xyz, radii, signed))
             nf = len(faces)
             surface = render_surface(vertices, faces, K, pose, w, h)
-            kw.update(surface=surface, sdf=model.sdf(), target=model.target,
+            kw.update(surface=surface, sdf=signed[:len(model.field)], target=model.target,
                       confidence=model.confidence, mesh_weight=min(1., (step+1-a.mesh)/a.ramp))
     terms = joint_loss(rgb, frame, raw, **kw)
     if "surface" in kw:
@@ -158,6 +180,13 @@ def optimize(a, run, frame, layout):
         loss, count = joint_sdf.loss(model, site_frame, layout, step-a.mesh)
         terms.update(plane_sdf=loss, plane_sites=count)
         terms["total"] = terms["total"] + .005 * kw["mesh_weight"] * loss
+        if model.lidar_pairs is not None:
+            value, angle, valid = joint_lidar_cells.loss(
+                model, model.lidar_links, step-a.mesh, xyz, signed, radii)
+            terms.update(lidar_zero=value, lidar_gradient=angle, lidar_cells=valid,
+                         lidar_offset=model.lidar_shift.tanh().square().mean())
+            direct = sum(terms[k] * v for k, v in joint_lidar_pairs.WEIGHTS.items())
+            terms["total"] = terms["total"] + kw["mesh_weight"] * direct
     if not torch.isfinite(terms["total"]):
         raise FloatingPointError(f"Nonfinite loss at update {step+1}")
     terms["total"].backward()
@@ -176,6 +205,13 @@ def spawn_pass(a, train, step):
         if len(subset) > a.growth_views:
             subset = [subset[j] for j in np.linspace(0, len(subset)-1, a.growth_views, dtype=int)]
         return subset, a.late_limit
+    return None
+
+
+def lidar_pass(a, train, step):
+    passes = getattr(a, "lidar_passes", ())
+    if step in passes:
+        return train[passes.index(step)::len(passes)]
     return None
 
 
@@ -229,11 +265,24 @@ def refine(a, run, data, layout):
             added = grow(model, run.field, data, a, step, layout)
         if elapsed % a.refresh_every == 0 and not added:
             model.fuse(data, views=a.refresh_views)
-    if added or elapsed % a.rebuild_every == 0 or step == a.color:
+    probes = lidar_pass(a, data.train, step)
+    if probes is not None:
+        results = joint_lidar_pairs.refine_pairs(model, run.field, data, probes, a.lidar_pair_limit,
+                                                 a.seed+step)
+        log(a, step=step, lidar_refinement=results)
+        tqdm.write(f"Step {step:,} · {results['views']:,} training views · "
+                   f"{results['added']:,} new LiDAR pairs · {results['total']:,} total · "
+                   f"{model.count:,} RGB Gaussians")
+    if probes is not None or added or elapsed % a.rebuild_every == 0 or step == a.color:
         rebuild(model, a.triangulator)
-        stats = dict(step=step, pivot_owners=len(model.selected), sites=len(model.field),
+        stats = dict(step=step, pivot_owners=len(model.selected), sites=model.site_count,
                      tetrahedra=len(model.cells), gaussians=model.count,
                      observed_fraction=float((model.confidence > 0).float().mean()))
+        if getattr(a, "adaptive_lidar", False):
+            if model.lidar_pairs is not None:
+                model.lidar_links = joint_lidar_cells.build(model)
+            stats.update(lidar_pairs=0 if model.lidar_pairs is None else len(model.lidar_pairs),
+                         lidar_links=0 if model.lidar_links is None else len(model.lidar_links))
         if hasattr(model, "plane_anchors"):
             stats["spawned_owners"] = int((model.selected >= model._plane_start).sum())
             tqdm.write(f"Step {step:,} · {stats['spawned_owners']:,} spawned Gaussians "
@@ -307,7 +356,7 @@ def run(a, data, layout, path):
                 pivot_owners=len(model.selected), view_faces=faces, **vals,
                 peak_gib=torch.cuda.max_memory_allocated(data.device)/2**30 if model.base_means.is_cuda else None)
         if (done % a.save_every == 0 or (milestone and done != 1) or done == a.mesh-1
-                or spawn_pass(a, data.train, done) is not None):
+                or spawn_pass(a, data.train, done) is not None or lidar_pass(a, data.train, done) is not None):
             training.save(a, data, state, config)
         if done < a.steps and ((milestone and done != 1) or done % 4000 == 0):
             evaluate(a, data, state)

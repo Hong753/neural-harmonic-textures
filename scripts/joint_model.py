@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from joint_init import initialize, make_optimizers
+import joint_lidar_pairs as pairs
 from milo_model import MiloModel
 from nht_discrete_lidar import LidarSplitGrowth
 from nht_position_policy import PositionPolicy
@@ -16,7 +17,7 @@ from prepare_nht_plane_evidence import write_atomic
 
 
 class JointModel(MiloModel):
-    """Every pivot box follows a live Gaussian. The only extra parameter is its field."""
+    """Gaussian pivot boxes follow the splats. Optional LiDAR pairs stay in the scan frame."""
 
     def __init__(self, base, shader, config, frame):
         nn.Module.__init__(self)
@@ -71,7 +72,10 @@ class JointModel(MiloModel):
 
     def field_optimizer(self):
         group = dict(params=[self.field], name="field", lr=.015, initial_lr=.015)
-        return torch.optim.Adam([group], eps=1e-9, fused=self.field.is_cuda)
+        groups = [group]
+        if self.lidar_shift is not None:
+            groups.append(pairs.group(self.lidar_shift))
+        return torch.optim.Adam(groups, eps=1e-9, fused=self.field.is_cuda)
 
     @torch.no_grad()
     def viewer_state(self, ema):
@@ -86,6 +90,7 @@ class JointModel(MiloModel):
             # Gaussian geometry already contains all updates. Share zero storage.
             zero = self.base_means.new_zeros((len(self.selected), 3))
             state.update(displacement=zero, log_stretch=zero, spin=zero)
+            pairs.save_pairs(self, state)
         return state
 
 
@@ -134,6 +139,8 @@ def save(a, data, run, config):
     if done < a.steps:
         state.update(optimizers={k: opt.state_dict() for k, opt in run.opts.items()},
                      decoder=run.decoder.state_dict(), field=run.field.state_dict() if run.field else None)
+        if model.lidar_pairs is not None:
+            state["lidar_links"] = model.lidar_links
     write_atomic(path, lambda f: torch.save(state, f))
     print(f"Saved {path} at {done:,} updates", flush=True)
 
@@ -178,6 +185,17 @@ def restore(a, data, path, config):
         for key in ("cells", "target", "confidence", "site_factor"):
             if key in saved:
                 setattr(model, key, load(key))
+        pairs.restore_pairs(model, saved)
+        if model.lidar_pairs is not None:
+            if not config.get("adaptive_lidar") or done < a.lidar_passes[0]:
+                raise ValueError("Unexpected LiDAR sites in joint checkpoint")
+            if done < a.steps:
+                links = ck["lidar_links"]
+                if (links.dtype != torch.int32 or links.ndim != 2 or links.shape[1] != 2
+                        or (links < 0).any() or (links[:, 0] >= len(model.lidar_pairs)).any()
+                        or (links[:, 1] >= len(model.cells)).any()):
+                    raise ValueError("Invalid LiDAR cell links")
+                model.lidar_links = links.to(data.device, copy=True)
         field = model.field_optimizer()
     if done < a.steps:
         for k, opt in opts.items():
@@ -236,9 +254,9 @@ def schedule(a, run):
     decoder = run.decoder.param_groups[0]
     decoder["lr"] = decoder["initial_lr"] * _cosine(step/(a.steps-1))
     if run.field is not None:
-        group = run.field.param_groups[0]
-        group["lr"] = 0. if color_only else group["initial_lr"] * _cosine((step-a.mesh)/(a.color-a.mesh))
-        model.field.requires_grad_(not color_only)
+        for group in run.field.param_groups:
+            group["lr"] = 0. if color_only else group["initial_lr"] * _cosine((step-a.mesh)/(a.color-a.mesh))
+            group["params"][0].requires_grad_(not color_only)
 
 
 @torch.no_grad()
@@ -248,14 +266,16 @@ def update(run):
     if run.field is not None and model.field.requires_grad:
         active.append(run.field)
     for opt in active:
-        group = opt.param_groups[0]
-        if group["name"] != "features":
-            torch.nn.utils.clip_grad_norm_(group["params"], 5., error_if_nonfinite=True)
+        for group in opt.param_groups:
+            if group["name"] != "features":
+                torch.nn.utils.clip_grad_norm_(group["params"], 5., error_if_nonfinite=True)
     for opt in active:
         opt.step()
         opt.zero_grad(set_to_none=True)
     if run.field is not None and model.field.requires_grad:
         model.field.clamp_(-3., 3.)
+        if model.lidar_shift is not None:
+            model.lidar_shift.clamp_(-3., 3.)
     for k, p in model.shader.named_parameters():
         run.ema[k].lerp_(p.detach(), .05)
     run.done += 1

@@ -98,7 +98,7 @@ form h1{font-size:21px;margin-top:0}form input{width:100%;margin:8px 0 15px}#den
 <button id="rotate" title="Rotate the image 180 degrees">Flip 180°</button>
 <button id="reset" title="Return to the selected camera (R)">Reset pose</button>
 </nav>
-<aside id="planeLegend" aria-label="Plane coverage and Gaussian birth locations" aria-live="polite" hidden></aside>
+<aside id="planeLegend" aria-label="Plane coverage, Gaussian births and LiDAR mesh refinement" aria-live="polite" hidden></aside>
 <section id="stage">
 <div id="screen" hidden>
 <canvas id="canvas" tabindex="0" aria-label="Interactive camera. Drag to look around, scroll to move."></canvas>
@@ -180,7 +180,7 @@ let planeSignature="";
 function planeLegend(){
  const panels=(pair?[a.value,b.value]:[a.value]).map(selected);
  const estimated=free||index%8===0;
- const key=JSON.stringify([estimated,items.some(m=>m.spawn),panels.map(m=>[m?.id,m?.spawn])]);
+ const key=JSON.stringify([estimated,items.some(m=>m.spawn),panels.map(m=>[m?.id,m?.spawn,m?.refinement])]);
  if(key===planeSignature)return;
  planeSignature=key;
  const btn=$("planes"), legend=$("planeLegend");
@@ -188,17 +188,26 @@ function planeLegend(){
  btn.setAttribute("aria-pressed",!!panels[0]?.kind?.endsWith("/plane_activity"));
  legend.replaceChildren();
  panels.forEach((m,i)=>{
-   if(!m?.spawn)return;
-   const mode=m.kind.split("/").pop();
-   if(!["plane_activity","plane_births","plane_gaps"].includes(mode))return;
-   const {total,step,recent,earliest}=m.spawn;
-   const known=step!=null&&recent!=null, pending=step==null&&!total&&m.step<earliest;
+   if(!m?.spawn&&!m?.refinement)return;
    const row=document.createElement("div"), keys=document.createElement("div");
    row.className="planeRow";keys.className="planeKeys";
    function add(parent,cls,text){
      const el=document.createElement("span");el.className=cls;el.textContent=text;parent.append(el);return el;
    }
    if(pair)add(keys,i?"badge b":"badge",i?"B":"A");
+   if(m.refinement){
+     const {total,recent}=m.refinement;
+     if(total>(recent??0))add(keys,"planeKey",recent==null?"All pairs":"Earlier pairs").style.setProperty("--swatch","#c190ff");
+     if(recent)add(keys,"planeKey","Latest pairs").style.setProperty("--swatch","#71ff83");
+     row.append(keys);
+     const delta=recent==null?"":" · "+num(recent)+" added last pass";
+     add(row,"planeCounts",num(total)+" LiDAR pairs · "+num(2*total)+" mesh sites across scene"+delta);
+     legend.append(row);
+     return;
+   }
+   const mode=m.kind.split("/").pop();
+   const {total,step,recent,earliest}=m.spawn;
+   const known=step!=null&&recent!=null, pending=step==null&&!total&&m.step<earliest;
    if(mode!=="plane_births"){
      const gap=add(keys,"planeKey gap",estimated?"Estimated gaps":"Undercovered now");
      gap.style.setProperty("--swatch","#ff5635");

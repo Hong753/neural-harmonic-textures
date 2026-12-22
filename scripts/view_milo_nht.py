@@ -42,6 +42,12 @@ PLANE_LEGEND = (
     "Free and held-out views estimate gaps from nearby verified training masks. "
     "Areas outside their coverage have no gap overlay."
 )
+LIDAR_LEGEND = (
+    "LiDAR refinement marks the measured midpoint of each added pair of mesh sites. "
+    "Green marks the latest refinement pass and violet marks earlier pairs. "
+    "Counts cover the whole scene. A marker shows where geometry was added, "
+    "even if the mesh still has a hole."
+)
 LEGENDS = (
     "Latest follows the newest complete snapshot. Initial keeps the starting geometry for comparison.",
     f"Surface support marks Gaussian opacity ≥{ALPHA_MIN:g} without a triangle in magenta. "
@@ -96,12 +102,28 @@ def _metadata(path, stamp):
     if obj.get("joint") and obj.get("config", {}).get("wm_spawn") and "plane_anchors" in obj:
         from joint_spawn_markers import summary
         spawn = summary(obj, path.parent)
-    return Path(obj["source"]).expanduser().resolve(), step, transform, _mesh_ready(obj), spawn
+    ready = _mesh_ready(obj)
+    refinement = None
+    if ready and "lidar_pairs" in obj["model"]:
+        pairs = obj["model"]["lidar_pairs"]
+        recent = obj["model"].get("lidar_latest")
+        if not torch.is_tensor(pairs) or pairs.ndim != 2 or pairs.shape[1] != 8:
+            raise ValueError("Invalid LiDAR pair locations")
+        if recent is not None and (type(recent) is not int or not 0 <= recent <= len(pairs)):
+            raise ValueError("Invalid LiDAR refinement count")
+        if len(pairs):
+            refinement = dict(total=len(pairs), recent=recent)
+    return Path(obj["source"]).expanduser().resolve(), step, transform, ready, spawn, refinement
 
 
 class PlaneModel(Model):
     def public(self):
         return dict(super().public(), spawn=self.config["spawn"])
+
+
+class RefinementModel(Model):
+    def public(self):
+        return dict(super().public(), refinement=self.config["refinement"])
 
 
 class MiloScene(DiskScene):
@@ -125,18 +147,18 @@ class MiloScene(DiskScene):
                 if not _complete_archive(path, stamp):
                     notices.append(f"Waiting for {name} to finish writing")
                     continue
-                source, step, transform, ready, spawn = _metadata(path, stamp)
+                source, step, transform, ready, spawn, refinement = _metadata(path, stamp)
                 raw = self.override or source
                 if self.raw is None:
                     self._cameras(raw)
                 if raw != self.raw:
                     raise ValueError("Snapshots reference different captures")
-                snapshots.setdefault((reference, step), (path, stamp, transform, ready, spawn))
+                snapshots.setdefault((reference, step), (path, stamp, transform, ready, spawn, refinement))
             except (OSError, RuntimeError, ValueError, KeyError, TypeError, EOFError, pickle.UnpicklingError) as exc:
                 notices.append(f"{name} · {exc}")
         models = {}
         for i, (reference, step) in enumerate(sorted(snapshots, key=lambda k: (k[0], -k[1]))):
-            path, stamp, transform, ready, spawn = snapshots[reference, step]
+            path, stamp, transform, ready, spawn, refinement = snapshots[reference, step]
             # A stable name and changing ID let the shared browser follow the
             # latest step even when starting from initial.pt before training.
             prefix = "Latest" if i == 0 else "Initial" if path.name == "initial.pt" else "Previous"
@@ -165,6 +187,11 @@ class MiloScene(DiskScene):
                     item = PlaneModel(path, path.parent, prefix.lower() + "/" + kind,
                                       f"{prefix} · {label}", step, transform, stamp, priority, config)
                     models[item.key] = item
+            if refinement is not None:
+                item = RefinementModel(path, path.parent, prefix.lower() + "/lidar_refinement",
+                                       f"{prefix} · LiDAR refinement", step, transform, stamp,
+                                       len(MODES) + len(PLANE_MODES), dict(config, refinement=refinement))
+                models[item.key] = item
         return models, notices
 
 
@@ -200,10 +227,22 @@ class MiloFrame:
             rgb, alpha = s.model.rgb(K, c2w, width, height)
             if self.kind == "coverage":
                 rgb = alpha[..., None].expand(-1, -1, 3)
-        if self.kind in ("gaussian_depth", "support"):
+        if self.kind in ("gaussian_depth", "support", "lidar_refinement"):
             z, alpha = s.model.depth(K, c2w, width, height)
             if self.kind == "gaussian_depth":
                 rgb = _depth_rgb(z, alpha >= ALPHA_MIN)
+            elif self.kind == "lidar_refinement":
+                from joint_spawn_markers import markers
+                mesh_z, normals, ids = render_surface(s.mesh.vertices, s.mesh.faces, K, c2w, width, height)
+                # A pair contributes one mark at its observed return, independently
+                # of how optimization has moved the nearby zero crossing.
+                dots = markers(s.model.lidar_pairs[:, :6], getattr(s.model, "lidar_latest", None),
+                               K, c2w, z, alpha, mesh_z=mesh_z)
+                light = normals.new_tensor([-.45, -.55, -.70])
+                gray = .12 + .50 * (normals * light).sum(-1).clamp(0., 1.)
+                rgb = torch.where(ids >= 0, gray, 0.)[..., None]
+                for layer, color in ((1, [193, 144, 255]), (2, [113, 255, 131])):
+                    rgb = torch.where((dots == layer)[..., None], rgb.new_tensor(color)/255, rgb)
             else:
                 mesh_z, _, ids = render_surface(s.mesh.vertices, s.mesh.faces, K, c2w, width, height)
                 rgb = _support_rgb(rgb, mesh_z, ids, alpha, z)
@@ -216,6 +255,8 @@ class MiloPreview(Preview):
         data["notices"] = [*data["notices"], *LEGENDS]
         if any("spawn" in m for m in data["models"]):
             data["notices"].append(PLANE_LEGEND)
+        if any("refinement" in m for m in data["models"]):
+            data["notices"].append(LIDAR_LEGEND)
         return data
 
     @torch.no_grad()

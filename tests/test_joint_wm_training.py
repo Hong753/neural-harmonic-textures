@@ -53,13 +53,16 @@ def test_launcher_and_schedule(tmp_path, scene, count, port):
     assert trainer.spawn_pass(a, train, a.mesh) is None
 
 
-def test_scratch_spawn_mesh_resume(tiny, tmp_path, monkeypatch):
+@pytest.mark.parametrize("pair_growth", [False, True])
+def test_scratch_spawn_mesh_resume(tiny, tmp_path, monkeypatch, pair_growth):
     a, data, baseline = tiny
     old = trainer.configuration(a, data, baseline)
     assert "wm_spawn" not in old and "wm_normal" not in old["weights"]
     a.wm_spawn = True
     a.spawn_early, a.spawn_late = [7], [10]
     a.early_limit, a.late_limit = 8, 5
+    if pair_growth:
+        a.adaptive_lidar, a.lidar_passes, a.lidar_pair_limit = True, [9, 11], 32
     masks = trainer.resolve_root(tmp_path)
     root = tmp_path / "wm"
     root.mkdir()
@@ -130,5 +133,7 @@ def test_scratch_spawn_mesh_resume(tiny, tmp_path, monkeypatch):
     assert [b["step"] for b in births] == [7, 10]
     assert all(b["spawned_gaussians"] > 0 for b in births)
     assert sum(b["spawned_gaussians"] for b in births) == len(state.model.plane_anchors)
+    if pair_growth:
+        assert len(state.model.lidar_pairs) and not state.model.lidar_shift.requires_grad
     assert not state.model.base_means.requires_grad and not state.model.field.requires_grad
     assert state.model.base_features.requires_grad

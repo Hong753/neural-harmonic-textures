@@ -35,7 +35,8 @@ def _percent(rows, kind, metric):
 def compare(root, scene):
     runs = {}
     for label, name in (("12k", "milo_lidar_12k"), ("Dense", "milo_dense_24k"),
-                        ("Joint", "joint_milo_layout_128k")):
+                        ("Joint", "joint_milo_layout_128k"), ("WM", "joint_milo_wm_spawn_128k"),
+                        ("LiDAR", "joint_milo_lidar_pairs_128k")):
         result = _latest(root/scene/"nht"/name)
         if result:
             runs[label] = result
