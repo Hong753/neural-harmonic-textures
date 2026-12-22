@@ -30,6 +30,18 @@ MODES = (
     ("gaussian_depth", "Gaussian depth"),
 )
 GAUSSIAN_MODES = {"texture", "coverage", "gaussian_depth"}
+PLANE_MODES = (
+    ("plane_activity", "Plane activity"),
+    ("plane_gaps", "Undercovered planes"),
+    ("plane_births", "Spawn locations"),
+)
+PLANE_LEGEND = (
+    "Plane activity overlays current deficits and saved Gaussian birth positions. "
+    "Red-orange marks eligible wall, floor and ceiling pixels before sampling. "
+    "Yellow marks the latest spawn check and cyan marks earlier births. "
+    "Free and held-out views estimate gaps from nearby verified training masks. "
+    "Areas outside their coverage have no gap overlay."
+)
 LEGENDS = (
     "Latest follows the newest complete snapshot. Initial keeps the starting geometry for comparison.",
     f"Surface support marks Gaussian opacity ≥{ALPHA_MIN:g} without a triangle in magenta. "
@@ -80,7 +92,16 @@ def _metadata(path, stamp):
         raise ValueError("Invalid snapshot origin or update")
     transform = np.eye(4)
     transform[:3, 3] = -center
-    return Path(obj["source"]).expanduser().resolve(), step, transform, _mesh_ready(obj)
+    spawn = None
+    if obj.get("joint") and obj.get("config", {}).get("wm_spawn") and "plane_anchors" in obj:
+        from joint_spawn_markers import summary
+        spawn = summary(obj, path.parent)
+    return Path(obj["source"]).expanduser().resolve(), step, transform, _mesh_ready(obj), spawn
+
+
+class PlaneModel(Model):
+    def public(self):
+        return dict(super().public(), spawn=self.config["spawn"])
 
 
 class MiloScene(DiskScene):
@@ -104,18 +125,18 @@ class MiloScene(DiskScene):
                 if not _complete_archive(path, stamp):
                     notices.append(f"Waiting for {name} to finish writing")
                     continue
-                source, step, transform, ready = _metadata(path, stamp)
+                source, step, transform, ready, spawn = _metadata(path, stamp)
                 raw = self.override or source
                 if self.raw is None:
                     self._cameras(raw)
                 if raw != self.raw:
                     raise ValueError("Snapshots reference different captures")
-                snapshots.setdefault((reference, step), (path, stamp, transform, ready))
+                snapshots.setdefault((reference, step), (path, stamp, transform, ready, spawn))
             except (OSError, RuntimeError, ValueError, KeyError, TypeError, EOFError, pickle.UnpicklingError) as exc:
                 notices.append(f"{name} · {exc}")
         models = {}
         for i, (reference, step) in enumerate(sorted(snapshots, key=lambda k: (k[0], -k[1]))):
-            path, stamp, transform, ready = snapshots[reference, step]
+            path, stamp, transform, ready, spawn = snapshots[reference, step]
             # A stable name and changing ID let the shared browser follow the
             # latest step even when starting from initial.pt before training.
             prefix = "Latest" if i == 0 else "Initial" if path.name == "initial.pt" else "Previous"
@@ -123,12 +144,27 @@ class MiloScene(DiskScene):
                 prefix = "Baseline" if len(self.baselines) == 1 else f"Baseline {reference}"
             if i == 0 and not ready:
                 notices.append("Joint NHT is training. Mesh views appear at the first mesh checkpoint.")
+            config = {}
+            if spawn is not None:
+                layout = path.parent / "layout"
+                complete = ((layout/"manifest.json").is_file() and (layout/"planes.npz").is_file()
+                            and (layout/"views").is_dir())
+                config.update(spawn=spawn, layout_available=complete)
+                if not complete:
+                    notices.append(f"{prefix} · Layout cache missing. Only saved birth locations are available.")
             for priority, (kind, label) in enumerate(MODES):
                 if not ready and kind not in GAUSSIAN_MODES:
                     continue
                 item = Model(path, path.parent, prefix.lower() + "/" + kind,
-                             f"{prefix} · {label}", step, transform, stamp, priority, {})
+                             f"{prefix} · {label}", step, transform, stamp, priority, config)
                 models[item.key] = item
+            if spawn is not None:
+                for priority, (kind, label) in enumerate(PLANE_MODES, len(MODES)):
+                    if not config["layout_available"] and kind != "plane_births":
+                        continue
+                    item = PlaneModel(path, path.parent, prefix.lower() + "/" + kind,
+                                      f"{prefix} · {label}", step, transform, stamp, priority, config)
+                    models[item.key] = item
         return models, notices
 
 
@@ -153,6 +189,9 @@ class MiloFrame:
     @torch.no_grad()
     def render(self, pose, K, width, height):
         s = self.snapshot
+        if self.kind.startswith("plane_"):
+            rgb = s.diagnostics.render(s, self.kind, pose, K, width, height)
+            return (rgb.clamp(0., 1.) * 255).round().byte().cpu().numpy()
         if self.kind in ("mesh_depth", "clay", "normals"):
             return DiskFrame(s.mesh, self.kind).render(pose, K, width, height)
         c2w, K = (torch.as_tensor(a, device=s.device, dtype=torch.float32).contiguous()
@@ -175,6 +214,8 @@ class MiloPreview(Preview):
     def catalog(self):
         data = super().catalog()
         data["notices"] = [*data["notices"], *LEGENDS]
+        if any("spawn" in m for m in data["models"]):
+            data["notices"].append(PLANE_LEGEND)
         return data
 
     @torch.no_grad()
@@ -183,7 +224,16 @@ class MiloPreview(Preview):
         torch.cuda.set_device(device)
         obj = _load(item.path, item.stamp)
         print(f"GPU {self.gpu} · {item.path.name} · step {item.update:,}", flush=True)
-        return Snapshot(_restore_model(obj, device), device)
+        return self._snapshot(item, obj, device)
+
+    def _snapshot(self, item, obj, device):
+        snapshot = Snapshot(_restore_model(obj, device), device)
+        # RGB is often loaded first. Keep only the anchors and the small
+        # manifest so switching modes never reloads the model or its Adam state.
+        if "spawn" in item.config:
+            from joint_plane_view import PlaneActivity
+            snapshot.diagnostics = PlaneActivity(self.scene, item, obj, device)
+        return snapshot
 
     def renderer(self, model):
         key = (model.path, model.stamp)

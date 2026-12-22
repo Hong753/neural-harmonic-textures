@@ -23,6 +23,20 @@ bash scripts/joint_wm.sh view orange_office 7 8107 211.172.247.108
 
 The viewers bind to `0.0.0.0` and print a private URL with a random key. Use a trusted network. **Latest** follows complete snapshots. The viewer can wait during prior preparation. NHT, alpha and Gaussian depth appear after initialization. Mesh modes appear when the 45k build has finished. If present, the previous joint layout final checkpoint is available as a viewer comparison.
 
+### Inspect undercoverage and births
+
+The viewer reads existing WM runs. After updating the checkout, restart only the viewer processes and open their newly printed links. Click **Plane activity** or press **P** to toggle the overlay on panel A. The dropdown also offers **Undercovered planes** and **Spawn locations** separately. **Compare** lets you inspect any of these against the RGB or mesh from the same pose.
+
+| Color | Interpretation |
+| --- | --- |
+| Red-orange | Eligible wall, floor or ceiling pixels with insufficient coverage in this checkpoint. The color gets stronger with the deficit score. |
+| Yellow | Saved insertion positions from the last completed spawning check. The first check is at 18,000 updates. |
+| Cyan | Earlier insertion positions. If the latest count cannot be verified, all saved births appear in cyan. |
+
+The last check can add zero points. The legend reports scene-wide totals, while the dots show visible points at their original positions even if optimization subsequently moved them. The displayed gaps use the current coverage test before candidate sampling, proximity filtering and insertion limits. A successful insertion can close its own gap. Historical pre-insertion masks are unavailable in these snapshots.
+
+For a direct comparison, choose a **Train** camera and reset the pose. The viewer uses the cached verified layout and the trainer's coverage rule at the original probe resolution. In **Free camera** and **Held out**, **Estimated gaps** reprojects up to three nearby training views. No red in an area beyond their coverage is inconclusive. LiDAR, Gaussian depth and the mesh when available suppress occluded sites.
+
 ### Inputs and outputs
 
 - Outputs go to `/data/3dgs_outputs/<scene>/nht/joint_milo_wm_spawn_128k`. The wrapper ignores inherited `OUTPUT`. To run another experiment, set the same `WM_RUN_DIR` for training and viewing.
