@@ -40,7 +40,9 @@ def arguments(argv=None):
     p.add_argument("--source", type=Path, help="Moved input capture, for one scene")
     p.add_argument("--root", type=Path, default=Path("/data/3dgs_outputs"))
     p.add_argument("--out", type=Path)
-    p.add_argument("--panel-width", type=int, default=960)
+    p.add_argument("--include-wm-spawn", action="store_true",
+                   help="Also require the intermediate WM + spawning run at 128k")
+    p.add_argument("--panel-width", type=int, help="Default 1280, or 960 with --include-wm-spawn")
     p.add_argument("--crf", type=int, default=20)
     p.add_argument("--check", action="store_true", help="Check inputs and print paths without rendering")
     a = p.parse_args(argv)
@@ -51,10 +53,13 @@ def arguments(argv=None):
         p.error("Pass one --gs path per scene, Orange 4F first for both")
     if a.source and len(a.scenes) != 1:
         p.error("--source is for one scene")
+    if a.panel_width is None:
+        a.panel_width = 960 if a.include_wm_spawn else 1280
     if not 0 <= a.crf <= 51 or a.panel_width < 128 or a.panel_width % 8:
         p.error("Use CRF in [0, 51] and a panel width of at least 128 divisible by 8")
     a.root = a.root.expanduser().resolve()
-    a.out = (a.out or a.root / "nht_comparisons/joint_128k").expanduser().resolve()
+    folder = "joint_128k_with_wm_spawn" if a.include_wm_spawn else "joint_128k"
+    a.out = (a.out or a.root / "nht_comparisons" / folder).expanduser().resolve()
     return a
 
 
@@ -63,7 +68,10 @@ def inputs(a):
     parent = a.root / a.scene
     source = a.source
     variants = {}
-    for name, wm, pairs in reversed(RUNS):
+    # Use the same comparison in both scenes, even if just one intermediate
+    # run has finished. Never substitute a partial checkpoint for a final one.
+    runs = RUNS if a.include_wm_spawn else (RUNS[0], RUNS[-1])
+    for name, wm, pairs in reversed(runs):
         run = parent / "nht" / name
         obj, cameras, center, stamp = tour.load_scene(
             SimpleNamespace(run=run, scene=a.scene, source=source))
@@ -77,18 +85,18 @@ def inputs(a):
     for path in cameras.paths:
         if not path.is_file():
             raise FileNotFoundError(f"Missing recorded photograph {path}")
-    return cameras, variants, gs
+    return cameras, {name: variants[name] for name, _, _ in runs}, gs
 
 
 def build_renderers(variants, gs, device):
     # Extract the largest surface first. No tetrahedral grid stays resident.
     methods = {}
-    for name, _, _ in reversed(RUNS):
+    for name in reversed(variants):
         print(f"Preparing {name}", flush=True)
         methods[name] = tour.make_renderer(variants[name][0], device)
     if signature(gs.path) != gs.stamp:
         raise ValueError("The selected 3DGS model changed during loading")
-    return load_sh(gs, device), [methods[name] for name, _, _ in RUNS]
+    return load_sh(gs, device), [methods[name] for name in variants]
 
 
 def cameras_for_path(a, cameras, variants, gs, kind):
@@ -100,7 +108,7 @@ def cameras_for_path(a, cameras, variants, gs, kind):
     raw[:, :3, 3] += origin
     sh = transform_cameras(gs.transform, raw)
     joint = []
-    for name, _, _ in RUNS:
+    for name in variants:
         p = poses.copy()
         p[:, :3, 3] += origin - variants[name][1]
         joint.append(p)
@@ -110,14 +118,14 @@ def cameras_for_path(a, cameras, variants, gs, kind):
 def export(a, cameras, variants, gs, kind, get_renderers):
     from train_disk_nht import write_json
     poses, refs, sh_poses, joint = cameras_for_path(a, cameras, variants, gs, kind)
-    grid = Grid(a.scene, kind, poses, a.panel_width, gs.update)
+    grid = Grid(a.scene, kind, poses, a.panel_width, gs.update, variants)
     target = a.out / f"{a.scene}_{kind}.mp4"
     manifest = target.with_suffix(".json")
     preview = target.with_suffix(".png")
     settings = dict(version=1, scene=a.scene, trajectory=kind, fps=FPS, frames=len(poses),
                     size=list(grid.size), crf=a.crf, panels=grid.labels, step=tour.STEP,
                     trajectory_sha256=hashlib.sha256(poses.tobytes()+refs.tobytes()).hexdigest(),
-                    runs={name: list(variants[name][2]) for name, _, _ in RUNS},
+                    runs={name: list(variants[name][2]) for name in variants},
                     gs=dict(path=str(gs.path), step=gs.update, stamp=list(gs.stamp),
                             transform=gs.transform.tolist(), config=gs.config))
     if target.exists():
@@ -137,7 +145,7 @@ def export(a, cameras, variants, gs, kind, get_renderers):
                 K = cameras.Ks[j]
                 rgb = [pool.submit(grid.tile, baseline.render(sh_poses[i], K, width, height))]
                 mesh = []
-                for render, positions in zip(renders, joint):
+                for render, positions in zip(renders, joint, strict=True):
                     color, clay = render(positions[i], K, width, height)
                     rgb.append(pool.submit(grid.tile, color))
                     mesh.append(pool.submit(grid.tile, clay))
@@ -248,6 +256,8 @@ def main():
             cmd += ["--gpu", str(a.gpus[index % len(a.gpus)])]
         if a.gs:
             cmd += ["--gs", str(a.gs[index])]
+        if a.include_wm_spawn:
+            cmd += ["--include-wm-spawn"]
         if a.check:
             cmd += ["--check"]
         subprocess.run(cmd, check=True)

@@ -5,7 +5,11 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 SCENE_NAMES = {"orange4f": "Orange 4F", "orange_office": "Orange Office"}
-METHODS = ("No WM normals", "WM normals + spawning", "WM + adaptive LiDAR")
+METHODS = {
+    "joint_milo_layout_128k": "No WM normals",
+    "joint_milo_wm_spawn_128k": "WM normals + spawning",
+    "joint_milo_lidar_pairs_128k": "WM normals + adaptive LiDAR",
+}
 BG, BAR, WHITE, ACCENT = "#0d151e", "#192532", "#f2f6fa", "#69e0c7"
 
 
@@ -56,24 +60,26 @@ class PathMap:
 
 
 class Grid:
-    def __init__(self, scene, kind, poses, width, gs_step):
+    def __init__(self, scene, kind, poses, width, gs_step, variants):
+        names = [METHODS[key] for key in variants]
+        columns = 1 + len(names)
         self.w, self.h = width, 3*width//4
-        self.band = max(18, round(width/24))
+        self.band = max(18, round(width*3/64 if columns == 3 else width/24))
         self.title = 2*self.band
-        self.size = (4*width, self.title + 2*(self.band+self.h))
+        self.size = (columns*width, self.title + 2*(self.band+self.h))
         self.frame = Image.new("RGB", self.size, BG)
         self.map = PathMap(poses, self.w, self.h) if kind == "novel" else None
         self.labels = [
-            [f"3DGS  /  {gs_step:,} steps" if gs_step else "3DGS"] + ["NHT  /  " + name for name in METHODS],
+            [f"3DGS  /  {gs_step:,} steps" if gs_step else "3DGS"] + ["NHT  /  " + name for name in names],
             ["Novel camera path" if self.map else "GT photograph"] +
-            ["MILo  /  " + name for name in METHODS],
+            ["MILo  /  " + name for name in names],
         ]
         d = ImageDraw.Draw(self.frame)
         pad = max(5, width//48)
         d.text((pad, self.title/2), f"{SCENE_NAMES[scene]}    /    {kind.capitalize()} trajectory",
-               anchor="lm", font=font(min(round(self.title*.46), width//14)), fill=WHITE)
+               anchor="lm", font=font(min(round(self.title*.46), self.size[0]//51)), fill=WHITE)
         d.text((self.size[0]-pad, self.title/2), "NHT + MILo    /    128k steps       WM = WorldMirror",
-               anchor="rm", font=font(min(round(self.title*.35), width//18)), fill=ACCENT)
+               anchor="rm", font=font(min(round(self.title*.35), self.size[0]//65)), fill=ACCENT)
         for row, labels in enumerate(self.labels):
             y = self.title + row*(self.h+self.band)
             d.rectangle((0, y, self.size[0]-1, y+self.band-1), fill=BAR)
