@@ -72,3 +72,29 @@ python scripts/milo_report.py
 ```
 
 The mesh and neural model are saved as `mesh.ply` and `final.pt`. In `stats/val_step127999.json`, check RGB PSNR, `mesh_scan.gap_fraction`, `mesh_scan.within_3cm` and `mesh_scan.in_front_over_10cm` together. The new `mesh_gap_on_covered_gs.gap_fraction` measures missing or distant mesh hits specifically where Gaussian opacity is at least 0.65 and Gaussian depth is within 3 cm of LiDAR. A distant hit is more than 5 cm plus 3% of scan depth behind the return. These are consistency measures against the input scan projected into held-out poses. For interim comparisons use matching cameras from the 16-view validation files. The algorithm cannot supply measured support where the scan has no usable returns.
+
+## Compare all methods in one video
+
+Run this in the A100 checkout. The two GPUs render separate scenes in parallel. Pass just one GPU ID to render them sequentially.
+
+```bash
+source /opt/anaconda3/etc/profile.d/conda.sh &&
+conda activate nht-a100 &&
+cd ~/neural-harmonic-textures &&
+git pull --ff-only &&
+python -u scripts/compare_joint_trajectories.py both --gpus 4 5
+```
+
+The final file is `/data/3dgs_outputs/nht_comparisons/joint_128k/orange_comparison.mp4`. The four chapters follow the recorded and novel trajectories for Orange 4F, then the recorded and novel trajectories for Orange Office. At 10 fps the 13,438 frames last 22 minutes and 23.8 seconds. Each section also has a standalone MP4, a first-frame PNG and a JSON manifest. Each frame uses the same camera pose and intrinsics across all four columns. Every registered view is included in the recorded tour, including held-out photographs.
+
+| Panel | Reference | No WM normals | WM normals + spawning | WM + adaptive LiDAR |
+| --- | --- | --- | --- | --- |
+| Upper | Original 3DGS RGB | NHT RGB | NHT RGB | NHT RGB |
+| Lower | Recorded GT or novel camera map | Shaded MILo | Shaded MILo | Shaded MILo |
+
+The joint runs use the 128k `final.pt` in each scene's `nht/joint_milo_layout_128k`, `nht/joint_milo_wm_spawn_128k` and `nht/joint_milo_lidar_pairs_128k` directories. The first uses LiDAR and layout normals. The second adds WorldMirror (WM) normal supervision, plane spawning and an earlier geometry schedule. The final column keeps those changes and adds adaptive LiDAR samples to the mesh field. These runs cannot isolate the effect of the WM normal loss alone.
+
+- Add `--check` to print the checkpoint choices and validate camera inputs without using GPU memory. The exporter looks for the latest complete trained Gaussian PLY in the source capture, then the saved appearance-transfer input, a unique legacy PLY with camera metadata, or the 120k Continuous 3DGS control. It prints the 3DGS path and update. Its SH coefficients stay in their training frame.
+- To choose the baselines yourself, add `--gs /path/to/4f/point_cloud.ply /path/to/office/point_cloud.ply`. A run directory or SH checkpoint also works. Only specify `--gs-frame colmap` for baselines known to use the original raw COLMAP frame.
+- Each GPU holds the three baked NHT models, their extracted meshes and the 3DGS baseline. The tetrahedral grids are released after extraction. Use a free 80 GB A100 per scene. All panels render at camera resolution and are resized to fit 960 × 720 without cropping. The default MP4 is 3840 × 1600 at CRF 20.
+- Run the same command again after an interruption. Completed matching sections are reused and the incomplete section starts over. Joining copies the encoded video streams without re-encoding. Choose a new `--out` directory for different settings. A single scene name in place of `both` produces just its two sections.

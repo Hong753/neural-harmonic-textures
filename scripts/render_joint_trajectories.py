@@ -116,6 +116,7 @@ def trajectory(a, cameras, center, kind):
 def make_renderer(obj, device):
     """Materialize the final surface and splats once for both tours."""
     import torch
+    from milo_model import MiloModel
     from view_disk_nht import DiskFrame
     from view_milo_nht import Snapshot, _restore_model
 
@@ -124,8 +125,11 @@ def make_renderer(obj, device):
         print("Extracting the final MILo mesh once for all frames…", flush=True)
         mesh = Snapshot(model, device).mesh
         print(f"{model.count:,} Gaussians · {len(mesh.vertices):,} vertices · {len(mesh.faces):,} triangles")
-        model.cells = model.cells.new_empty((0, 4))
         raw = model.splats()
+        # The mesh has been extracted and the learned offsets are now baked
+        # into raw. Do not pin the tetrahedra, field, or duplicate base rows
+        # for the whole movie when several variants share one GPU.
+        model = MiloModel(raw, model.shader, model.shader_config, model.frame).eval()
         clay = DiskFrame(mesh, "clay")
 
     @torch.no_grad()
